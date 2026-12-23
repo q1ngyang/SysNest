@@ -7,7 +7,28 @@ SysNest 是一套个人使用的 Debian / Ubuntu 初始化和维护工具。一�
 
 **只初始化服务器，选 I 即可。** 这一步可以独立运行，无需图形环境、AI 客户端或 systemd 定时器。
 
-## 开始使用
+## 一行安装并打开菜单
+
+在 Debian 12 / 13 或 Ubuntu 22.04 / 24.04 / 26.04 的本机终端或 SSH 会话中，用 root 或有 sudo 权限的普通账号执行。**全新系统直接复制下面一行**，无需预装 Git、curl 或 Python 3。
+
+```sh
+sh -c 'set -e; s=; [ "$(id -u)" = 0 ] || s=sudo; $s apt-get update; $s apt-get install -y --no-remove --no-upgrade --no-install-recommends ca-certificates curl python3; code=$(curl -fsSL https://raw.githubusercontent.com/q1ngyang/SysNest/master/install.sh); exec sh -c "$code"'
+```
+
+已经有 curl 和 HTTPS 证书时，可用短命令。缺少 Python 3 时脚本会自动补装。
+
+```sh
+code=$(curl -fsSL https://raw.githubusercontent.com/q1ngyang/SysNest/master/install.sh) && sh -c "$code"
+```
+
+进入菜单后，选 **I** 做系统初始化，按 **0** 退出。下次输入 **`sysnest`** 即可重新打开。只想看三种场景的默认计划，可以运行 `sysnest init --dry-run`。
+
+- 完整命令会刷新 APT 索引，安装缺少的 `ca-certificates`、`curl` 和 `python3` 及必要依赖，不执行整机升级。没有 sudo 的最小系统请用 root 登录。
+- 命令会下载并执行 [install.sh](install.sh)，需要能访问 `raw.githubusercontent.com` 和 `codeload.github.com`。脚本校验运行文件的 SHA-256 后安装到 `/usr/local/bin/sysnest`，记录保存在 `/etc/sysnest/command.json`。请确认信任仓库后再运行，校验值随脚本一起提供。
+- 默认只安装命令。不会改动用户配置、安装客户端或启用定时器。再次执行可更新独立命令。已有闲时更新管理器时会保留当前安装，打开新版菜单后可选 **9** 升级。
+- 如需先检查脚本，下载后运行 `sh install.sh`。加 `--no-start` 可只安装不打开菜单。卸载时选 **U** 或运行 `sysnest uninstall`，已完成的初始化设置会保留。
+
+## 从源码运行（可选）
 
 在开发目录里获取源码。运行需要 Python 3.10+，执行系统修改时需要 sudo 或 root 权限。
 
@@ -17,7 +38,7 @@ cd SysNest
 python3 -IB .
 ```
 
-已有源码时只需运行最后一行。也可以[下载源码压缩包](https://github.com/q1ngyang/SysNest/archive/refs/heads/master.zip)，解压后进入包含 `__main__.py` 的目录。程序只使用 Python 标准库。
+已有源码时只需运行最后一行。也可以[下载源码压缩包](https://github.com/q1ngyang/SysNest/archive/refs/heads/master.zip)，解压后进入包含 `__main__.py` 的目录。程序只使用 Python 标准库。运行 `python3 -IB . install-cli` 可从当前源码安装独立命令，适合已准备好依赖的离线设备。
 
 想先看看会做什么，可以直接运行下面的命令。预览不会调用 sudo、联网、安装软件或写入配置。
 

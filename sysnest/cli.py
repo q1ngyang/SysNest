@@ -114,7 +114,18 @@ def status(details=True):
 
 def doctor():
     print("系统检查 · 只读")
-    arch = manager.platform_check()
+    try:
+        arch = manager.platform_check()
+    except Error as exc:
+        if MANIFEST.exists():
+            raise
+        from .provision import check_platform
+        check_platform()
+        if manager.command_record().exists():
+            manager.verify_command()
+        print("  通过  可独立执行系统初始化")
+        print(f"  闲时更新暂不可用。{exc}")
+        return 0
     print(f"  通过  systemd、pidfd、APT 和系统架构 {arch}")
     selected = managed(read(CONFIG)) if MANIFEST.exists() else ()
     failed = False
@@ -144,6 +155,9 @@ def doctor():
         manager.verify()
         print("  通过  已安装的管理器文件与清单一致")
         status()
+    elif manager.command_record().exists():
+        manager.verify_command()
+        print("  通过  独立命令已安装，未启用闲时更新")
     else:
         print("  管理器尚未安装")
     return int(failed)
@@ -347,11 +361,15 @@ def privileged(op, params):
             if not sys.stdin.isatty():
                 raise Error("系统初始化需要交互终端。")
             return apply(values[0])
-        if action in ("install", "upgrade"):
+        if action in ("install", "upgrade", "install-cli"):
             data = sys.stdin.buffer.read(2_000_001)
             if not values or bundle.digest(data) != values.pop():
                 raise Error("传输中的发行包内容发生变化。")
-            if action == "install":
+            if action == "install-cli":
+                changed = manager.install_command(data)
+                print(f"SysNest {VERSION} " + ("已安装。" if changed else "已是当前版本。"))
+                print("以后输入 sysnest 即可打开菜单。")
+            elif action == "install":
                 manager.install(data, manager.configuration(*values))
                 print("已安装。以后输入 sysnest 即可打开菜单。")
             elif manager.upgrade(data):
@@ -374,6 +392,9 @@ def privileged(op, params):
         elif action == "apps":
             manager.set_apps(values[0])
             print(f"管理范围已改为 {app_names(values[0])}。")
+        elif action == "uninstall-cli":
+            manager.uninstall_command()
+            print("已卸载独立命令，已完成的初始化设置保留。")
         elif action == "uninstall":
             manager.uninstall()
             print("已卸载管理器。保留所有客户端和用户数据。")
@@ -391,6 +412,12 @@ def privileged(op, params):
 
 def dispatch(args, wizard=False):
     cmd = args.cmd
+    if cmd == "install-cli":
+        if MANIFEST.exists():
+            manager.verify()
+            print("已安装闲时更新管理器，本次保留原安装。需要升级时请在新版菜单选择 9。")
+            return 0
+        return manage("install-cli", payload=bundle.current())
     if cmd == "init":
         from .bootstrap import wizard as initialize
         return initialize(args.profile, args.dry_run, default_user(), manage)
@@ -411,6 +438,10 @@ def dispatch(args, wizard=False):
             raise Error("已安装，请选择升级管理器。")
         return install(args, wizard)
     if not MANIFEST.exists():
+        if cmd == "uninstall" and manager.command_record().exists():
+            if not confirm("卸载独立命令？保留初始化设置。", args.yes, "REMOVE"):
+                return 1
+            return manage("uninstall-cli")
         raise Error("尚未安装。请先从源码目录或发行文件运行安装向导。")
     if cmd == "status":
         status()
@@ -444,6 +475,7 @@ def parser():
     init = sub.add_parser("init", help="交互初始化 Debian / Ubuntu，可独立使用")
     init.add_argument("--profile", choices=("desktop", "company", "public"), help="桌面、公司服务器或公网服务器")
     init.add_argument("--dry-run", action="store_true", help="只预览默认方案，不请求管理员权限")
+    sub.add_parser("install-cli", help="仅安装或更新 sysnest 命令，无需客户端或 systemd")
     setup = sub.add_parser("install", help="安装并启用自动更新")
     setup.add_argument("--user", help="日常使用客户端的普通用户")
     setup.add_argument("--apps", choices=CHOICES, help="默认管理当前可用的官方客户端")
@@ -458,7 +490,7 @@ def parser():
     upgrade = sub.add_parser("upgrade", help="升级管理器，保留设置")
     upgrade.add_argument("--file", help="从本地 sysnest.pyz 升级")
     upgrade.add_argument("--sha256", help="预期的发行文件校验值")
-    remove = sub.add_parser("uninstall", help="卸载管理器，保留应用和聊天")
+    remove = sub.add_parser("uninstall", help="卸载独立命令或管理器，保留应用和初始化设置")
     for item in (setup, upgrade, remove, scope):
         item.add_argument("--yes", "-y", action="store_true", help="跳过此操作的确认")
     update = sub.add_parser("update", help="立即更新选定客户端")
@@ -495,8 +527,12 @@ def menu(p):
   A  安装客户端                M  选择管理的客户端
   U  卸载管理器                0  退出""")
         else:
-            print("  尚未安装\n\n  1  安装管理器（可同时安装客户端）\n  2  检查系统环境\n  A  安装客户端（可单独安装）\n  0  退出")
+            print("  1  安装管理器并启用闲时更新\n  2  检查系统环境\n  A  安装客户端（可单独安装）")
             choices = {"1": ["install"], "2": ["doctor"], "a": ["client"]}
+            if manager.command_record().exists():
+                print("  U  卸载独立命令")
+                choices["u"] = ["uninstall"]
+            print("  0  退出")
         choices["i"] = ["init"]
         key = ask("\n请选择").lower()
         if key in ("0", "q", ""):

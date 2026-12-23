@@ -7,6 +7,8 @@ python3 -B -m unittest discover -s tests -v
 python3 -IB . --help
 ```
 
+修改版本号、程序、许可证或内置模板后，先检查差异，再执行 `python3 -IB tools/refresh_installer.py`，将更新的 `install.sh` 与源码一起提交。安装脚本从 `master` 的源码压缩包读取运行文件，逐项计算摘要，测试会检查摘要和打包文件清单。只改文档不需要刷新摘要。
+
 测试使用临时目录，尊重 `TMPDIR`。打包时把输出放在仓库外。以下示例中的目录可以换成自己的开发盘。
 
 ```bash

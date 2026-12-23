@@ -117,6 +117,72 @@ def clean_empty(directories):
             pass  # Leave unknown/nonempty paths alone.
 
 
+def command_record():
+    return CONFIG.with_name("command.json")
+
+
+def verify_command():
+    """A standalone command has no client settings, timer or systemd dependency."""
+    for path in (command_record(), BIN):
+        trusted(path.parent, directory=True)
+        trusted(path)
+    record = read(command_record())
+    if (record.get("project") != NAME or record.get("sha256") != bundle.digest(BIN.read_bytes())
+            or os.path.lexists(MANIFEST) or os.path.lexists(CONFIG)):
+        raise Error("独立命令与安装记录不符，已保留现有文件。")
+    return record
+
+
+@contextmanager
+def command_transaction():
+    record = command_record()
+    before = [(path, path.read_bytes() if path.exists() else None, mode)
+              for path, mode in ((BIN, 0o755), (record, 0o644))]
+    try:
+        yield
+    except BaseException:
+        for path, data, mode in before:
+            if data is None:
+                path.unlink(missing_ok=True)
+            else:
+                write(path, data, mode)
+        clean_empty((record.parent,))
+        raise
+
+
+def install_command(data):
+    """Install only the menu. Never directly replace a managed deployment."""
+    from .provision import check_platform
+    check_platform()
+    meta = bundle.inspect(data)
+    record = command_record()
+    if os.path.lexists(MANIFEST):
+        raise Error("闲时更新管理器已安装，请从新版菜单选择 9 升级。")
+    if os.path.lexists(record):
+        old = verify_command()
+        if not upgrade_needed(old, meta, old["sha256"], data):
+            return False
+    elif os.path.lexists(BIN) or os.path.lexists(CONFIG.parent):
+        raise Error(f"已有同名命令或配置目录，请核对 {BIN} 和 {CONFIG.parent}。")
+    ensure_dir(BIN.parent)
+    ensure_dir(record.parent)
+    with command_transaction():
+        write(BIN, data, 0o755)
+        if run([PYTHON, "-IB", BIN, "--version"]).strip() != meta["version"]:
+            raise Error("命令安装后版本校验失败。")
+        write(record, dict(meta, project=NAME, sha256=bundle.digest(data)))
+        verify_command()
+    return True
+
+
+def uninstall_command():
+    verify_command()
+    with command_transaction():
+        BIN.unlink()
+        command_record().unlink()
+    clean_empty((CONFIG.parent,))
+
+
 def timer(enable):
     systemctl("enable" if enable else "disable", "--now", TIMER.name)
 
@@ -153,7 +219,14 @@ def preflight(data, cfg):
     for ancestor in reversed(cache.parents):
         if os.path.lexists(ancestor):
             trusted(ancestor, directory=True)
-    for p in (BIN, SERVICE, TIMER, CONFIG.parent, STATE, cache):
+    reserved = [SERVICE, TIMER, STATE, cache]
+    if os.path.lexists(command_record()):
+        old = verify_command()
+        if old["sha256"] != bundle.digest(data):
+            raise Error("请使用已安装的 sysnest 命令开启闲时更新，或先更新独立命令。")
+    else:
+        reserved.extend((BIN, CONFIG.parent))
+    for p in reserved:
         if os.path.lexists(p):
             raise Error(f"已有文件或目录 {p}，安装不会覆盖。已安装时请选择升级脚本。")
     for unit in (SERVICE, TIMER):
@@ -185,22 +258,29 @@ def install(data, cfg):
             deploy(data, cfg, meta)
             systemctl("daemon-reload")
             timer(True)
+            command_record().unlink(missing_ok=True)
     except BaseException:
         clean_empty((runtime, STATE, CONFIG.parent))
         raise
 
 
-def upgrade(data):
-    old = verify()
-    meta = bundle.inspect(data)
+def upgrade_needed(old, meta, current_hash, data):
     if bundle.version(meta["version"]) < bundle.version(old["version"]):
         raise Error("拒绝降级。")
     if old["repository"] and meta["repository"] != old["repository"]:
         raise Error("发行包来源与原安装不匹配。")
     if old["version"] == meta["version"]:
-        if old["files"][str(BIN)] == bundle.digest(data):
+        if current_hash == bundle.digest(data):
             return False
         raise Error("版本号相同但文件内容不同，请使用更高版本。")
+    return True
+
+
+def upgrade(data):
+    old = verify()
+    meta = bundle.inspect(data)
+    if not upgrade_needed(old, meta, old["files"][str(BIN)], data):
+        return False
     with transaction():
         write(BIN, data, 0o755)
         if run([PYTHON, "-IB", BIN, "--version"]).strip() != meta["version"]:

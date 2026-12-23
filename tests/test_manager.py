@@ -127,6 +127,68 @@ class LifecycleTests(unittest.TestCase):
             return ""
         raise AssertionError(args)
 
+    def test_standalone_lifecycle_without_systemd_or_clients(self):
+        with patch("sysnest.provision.check_platform"):
+            self.assertTrue(manager.install_command(self.old))
+            self.assertFalse(manager.install_command(self.old))
+            self.assertTrue(manager.install_command(self.new))
+            with self.assertRaisesRegex(common.Error, "降级"):
+                manager.install_command(self.old)
+        self.assertEqual(manager.verify_command()["version"], "99.0.0")
+        self.assertEqual(list(manager.BIN.parent.iterdir()), [manager.BIN])
+        for path in (manager.MANIFEST, manager.SERVICE, manager.TIMER, manager.CONFIG, manager.STATE):
+            self.assertFalse(path.exists())
+        manager.uninstall_command()
+        self.assertFalse(manager.BIN.exists())
+        self.assertFalse(manager.command_record().exists())
+        manager.platform_check.assert_not_called()
+        self.control.assert_not_called()
+
+    def test_standalone_command_can_enable_idle_updates(self):
+        manager.install_command(self.old)
+        manager.install(self.old, self.cfg)
+        self.assertFalse(manager.command_record().exists())
+        self.assertEqual(manager.verify()["version"], VERSION)
+        self.control.assert_called_with("enable", "--now", manager.TIMER.name)
+        with self.assertRaisesRegex(common.Error, "管理器已安装"):
+            manager.install_command(self.new)
+        self.assertEqual(manager.BIN.read_bytes(), self.old)
+        manager.uninstall()
+        self.assertFalse(manager.CONFIG.parent.exists())
+
+    def test_failed_command_upgrade_restores_prior_binary_and_record(self):
+        manager.install_command(self.old)
+        self.shell.side_effect = subprocess.CalledProcessError(1, "version")
+        with self.assertRaises(subprocess.CalledProcessError):
+            manager.install_command(self.new)
+        self.assertEqual(manager.BIN.read_bytes(), self.old)
+        self.assertEqual(manager.verify_command()["version"], VERSION)
+
+    def test_failed_timer_activation_preserves_standalone_command(self):
+        manager.install_command(self.old)
+        self.control.side_effect = [None, RuntimeError("activation failed"), None]
+        with patch.object(manager.subprocess, "run") as run, self.assertRaisesRegex(RuntimeError, "activation"):
+            run.return_value.stdout = VERSION
+            manager.install(self.old, self.cfg)
+        self.assertEqual(manager.verify_command()["version"], VERSION)
+        self.assertFalse(manager.MANIFEST.exists())
+        self.assertFalse(manager.SERVICE.exists())
+
+    def test_command_never_overwrites_foreign_or_modified_files(self):
+        manager.BIN.parent.mkdir()
+        manager.BIN.symlink_to("unrelated")
+        with self.assertRaisesRegex(common.Error, "已有"):
+            manager.install_command(self.old)
+        self.assertTrue(manager.BIN.is_symlink())
+        manager.BIN.unlink()
+        manager.install_command(self.old)
+        manager.BIN.write_bytes(b"locally changed")
+        for operation in (lambda: manager.install_command(self.new),
+                          lambda: manager.install(self.old, self.cfg), manager.uninstall_command):
+            with self.assertRaisesRegex(common.Error, "不符"):
+                operation()
+        self.assertEqual(manager.BIN.read_bytes(), b"locally changed")
+
     def test_install_reconfigure_upgrade_uninstall(self):
         manager.install(self.old, self.cfg)
         self.assertEqual(list(manager.BIN.parent.iterdir()), [manager.BIN])

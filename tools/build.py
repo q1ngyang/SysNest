@@ -28,7 +28,8 @@ print(asset)
 if args.source:
     prefix = f"sysnest-{VERSION}"
     source = args.out / f"{prefix}.tar.gz"
-    paths = set(FILES) | {"README.md", "CHANGELOG.md", "CONTRIBUTING.md", ".gitignore", "tools/build.py"}
+    paths = set(FILES) | {"README.md", "CHANGELOG.md", "CONTRIBUTING.md", ".gitignore", "install.sh", "tools/build.py",
+                          "tools/refresh_installer.py"}
     for pattern in ("tests/test_*.py", "docs/*.md", ".github/workflows/*.yml"):
         paths.update(p.relative_to(root).as_posix() for p in root.glob(pattern))
     with source.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as stream, \
@@ -36,6 +37,7 @@ if args.source:
         for name in sorted(paths):
             payload = (root / name).read_bytes()
             info = tarfile.TarInfo(f"{prefix}/{name}")
+            info.mode = 0o755 if name == "install.sh" else 0o644
             info.size = len(payload)
             tar.addfile(info, BytesIO(payload))
     checksum = digest(source.read_bytes())
