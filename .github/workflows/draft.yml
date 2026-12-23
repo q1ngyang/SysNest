@@ -1,0 +1,31 @@
+name: Draft release from a version tag
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  draft:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify tag and build
+        run: |
+          set -eu
+          test "v$(python3 -IB . --version)" = "$GITHUB_REF_NAME"
+          python3 -B -m unittest discover -s tests -q
+          python3 -B tools/build.py "$RUNNER_TEMP/release" --repository "$GITHUB_REPOSITORY" --source
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c sysnest.pyz.sha256
+          python3 -IB sysnest.pyz --version
+      - name: Create a draft for maintainer review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            "$RUNNER_TEMP/release/sysnest.pyz" "$RUNNER_TEMP/release/sysnest.pyz.sha256" \
+            "$RUNNER_TEMP/release/"*.tar.gz "$RUNNER_TEMP/release/"*.tar.gz.sha256

@@ -1,0 +1,9 @@
+# SysNest · Zsh 基础配置，历史文件归当前用户所有。
+HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+HISTSIZE=5000
+SAVEHIST=5000
+setopt APPEND_HISTORY HIST_IGNORE_DUPS HIST_IGNORE_SPACE
+autoload -Uz compinit
+compinit
+bindkey -e
+PROMPT='%F{cyan}%n@%m%f %F{blue}%~%f %# '

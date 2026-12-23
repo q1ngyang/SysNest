@@ -1,0 +1,58 @@
+name: Tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ["debian:12-slim", "debian:13-slim", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04"]
+    container: ${{ matrix.image }}
+    steps:
+      - name: Prepare disposable container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 ca-certificates git vim zsh passwd adduser
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check source and portable installer
+        run: |
+          python3 -B -m unittest discover -s tests -v
+          python3 -B tools/build.py "$RUNNER_TEMP/release" --repository "$GITHUB_REPOSITORY" --source
+          cd "$RUNNER_TEMP/release"
+          sha256sum -c sysnest.pyz.sha256
+          sha256sum -c sysnest-*.tar.gz.sha256
+          python3 -IB sysnest.pyz --version
+          python3 -IB sysnest.pyz init --dry-run
+      - name: Test existing and new users inside the disposable container
+        run: |
+          test -f /.dockerenv
+          groupadd nestgroup
+          useradd -m -g nestgroup -s /bin/bash nestuser
+          python3 -IB - "$RUNNER_TEMP/release/sysnest.pyz" <<'PY'
+          import os, pwd, sys
+          from pathlib import Path
+          sys.path.insert(0, sys.argv[1])
+          from sysnest import provision as p, bootstrap as b
+          profile = b.Plan("company", ("nestuser",), base=False, zsh="plain",
+                           skeleton=True, change_shell=True, default_shell=True)
+          profile.validate(b.local_users())
+          p.configure(profile, b.local_users())
+          p.configure(profile, b.local_users())
+          PY
+          useradd -m nestnew
+          for account in nestuser nestnew; do
+            test "$(basename "$(getent passwd "$account" | cut -d: -f7)")" = zsh
+            for item in .vimrc .zshrc; do
+              file="/home/$account/$item"
+              cmp "/etc/skel/$item" "$file"
+              test "$(stat -c '%u:%g' "$file")" = "$(id -u "$account"):$(id -g "$account")"
+            done
+          done
+          grep -Fx "DSHELL=$(getent passwd nestuser | cut -d: -f7)" /etc/adduser.conf
