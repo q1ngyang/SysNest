@@ -113,7 +113,10 @@ def package_manager_busy():
     # Merely stat the inode; never acquire, unlink, or rewrite a package lock.
     keys = set()
     for path in ["/var/lib/dpkg/lock", "/var/lib/dpkg/lock-frontend"]:
-        st = Path(path).stat()
+        try:
+            st = Path(path).stat()
+        except FileNotFoundError:
+            continue  # A fresh image may not have run dpkg yet.
         keys.add(f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}")
     return any(keys.intersection(line.split()) for line in Path("/proc/locks").read_text().splitlines())
 
@@ -360,7 +363,7 @@ def idle_fingerprint(all_processes, desktops, servers):
         env = dict(x.split(b"=", 1) for x in Path(f"/proc/{p['pid']}/environ").read_bytes().split(b"\0") if b"=" in x)
         if env.get(b"CODEX_HOME", str(CODEX).encode()) != str(CODEX).encode():
             raise Defer("different_codex_home")
-        if "unix://" in p["args"]:
+        if "unix://" in p["args"] or "--listen=unix://" in p["args"]:
             rpc = Rpc()
             try:
                 if rpc.pid != p["pid"]:
@@ -479,20 +482,25 @@ def detached_parent(p):
             and Path(f"/proc/{p['pid']}/cgroup").read_text().strip().startswith(prefix + "app.slice/"))
 
 
+def unix_listener(args):
+    flags = args[1:]
+    if flags[:2] == ["-c", "features.code_mode_host=true"]:
+        flags = flags[2:]
+    return flags in (["app-server", "--listen", "unix://"], ["app-server", "--listen=unix://"])
+
+
 def remote_listener(servers):
-    """Recognize only the two SSH bootstrap forms observed in the packages."""
+    """Only the SSH bootstrap of the bundled CLI with its default user socket."""
     listeners = [p for p in servers if p["exe"].removesuffix(" (deleted)") == str(BINARY)
-                 and p["args"][1:] in (["app-server", "--listen", "unix://"],
-                                        ["-c", "features.code_mode_host=true", "app-server", "--listen", "unix://"])
-                 and detached_parent(p)]
+                 and unix_listener(p["args"]) and detached_parent(p)]
     if len(listeners) != 1:
         return None
     p = listeners[0]
     env = dict(x.split(b"=", 1) for x in Path(f"/proc/{p['pid']}/environ").read_bytes().split(b"\0") if b"=" in x)
     payload = env.get(b"CODEX_REMOTE_PAYLOAD", b"")
-    bootstrap = (b"nohup codex " in payload or
-                 (b"trap '' HUP" in payload and b"exec codex -c features.code_mode_host=true " in payload))
-    if not env.get(b"SSH_CONNECTION") or not bootstrap or b"app-server --listen unix://" not in payload:
+    launch = rb"(?:nohup|exec) codex (?:-c features\.code_mode_host=true )?app-server --listen[ =]unix://(?:\s|$)"
+    match = re.search(launch, payload)
+    if not env.get(b"SSH_CONNECTION") or not match or (match[0].startswith(b"exec") and b"trap '' HUP" not in payload):
         return None
     launcher = shutil.which("codex", path=os.fsdecode(env.get(b"PATH", b"")))
     if (env.get(b"CODEX_HOME", os.fsencode(ROOT / ".codex")) != os.fsencode(CODEX)
@@ -505,8 +513,10 @@ def verify_remote(listener, state, pkg):
     """Record the actual socket peer and its picker, once per new process."""
     verified = state.get("remote_verified", {})
     if (verified.get("process") == identity(listener) and verified.get("package") == pkg["version"]
-            and verified.get("boot") == boot_id()):
+            and verified.get("boot") == boot_id() and verified.get("fingerprint") == pkg["fingerprint"]
+            and not state.get("awaiting_remote_reconnect")):
         return
+    state.pop("remote_verified", None)
     rpc = Rpc()
     try:
         if rpc.pid != listener["pid"]:
@@ -516,7 +526,7 @@ def verify_remote(listener, state, pkg):
         if f"/{version} " not in rpc.server_info["userAgent"] or not models:
             raise Defer("unverified_remote_version_or_models")
         state["remote_verified"] = {"process": identity(listener), "package": pkg["version"],
-                                    "boot": boot_id(), "server": version, "at": time.time(),
+                                    "boot": boot_id(), "server": version, "fingerprint": pkg["fingerprint"], "at": time.time(),
                                     "models": [m["id"] for m in models if not m.get("hidden")]}
         state.pop("awaiting_remote_reconnect", None)
     finally:
@@ -543,14 +553,17 @@ def stable_idle(state, sample, seconds):
 
 def inspect_runtime(cfg, state, pkg, verify, force=False):
     processes, desktops, servers = inventory()
+    state.pop("runtime", None)
     listener = remote_listener(servers)
     others = [p for p in servers if p is not listener]
+    outdated = listener is not None and stale(listener)
+    if outdated or not listener:
+        state.pop("remote_verified", None)
+    elif verify:
+        verify_remote(listener, state, pkg)
     targets = choose_targets(desktops, others)
-    if listener:
-        if stale(listener):
-            targets = [listener, *targets]
-        elif verify:
-            verify_remote(listener, state, pkg)
+    if outdated:
+        targets = [listener, *targets]
     if (CODEX / "packages/app-server-daemon/current/bin/codex").exists():
         raise Defer("official_managed_daemon_present")
     state["runtime"] = {"package": pkg["version"], "desktop": len(desktops), "servers": len(servers),
@@ -582,7 +595,7 @@ def evaluate(cfg, state, apply, for_apt=False, *, manual=False, force=False):
         raise Defer("apt_or_dpkg_running")
     pkg = package()
     state["package"] = pkg
-    desktops, servers, listener, targets, sample = inspect_runtime(cfg, state, pkg, not for_apt and not force, force)
+    desktops, servers, listener, targets, sample = inspect_runtime(cfg, state, pkg, not for_apt, force)
     if force:
         state.pop("idle", None)
     quiet = manual or stable_idle(state, sample, cfg["idle_seconds"])
@@ -602,16 +615,25 @@ def evaluate(cfg, state, apply, for_apt=False, *, manual=False, force=False):
         return "apt_ready"
 
     if not targets:
+        if state.get("awaiting_remote_reconnect"):
+            return "waiting_for_client_reconnect"
         if desktops or servers:
             state["verified_runtime"] = {"at": time.time(), "package": pkg["version"],
                                          "processes": [identity(p) for p in desktops + servers]}
-        if state.get("awaiting_remote_reconnect"):
-            return "waiting_for_client_reconnect"
         if not desktops and not servers:
             return "app_not_running_no_action"
         return "healthy_no_stale_targets"
-    if not force and state.get("attempted_package") == pkg["fingerprint"]:
-        raise Defer("already_attempted_this_package_review_required")
+    # A later SSH reconnect may expose a different old process for the same package.
+    boot = boot_id()
+    attempts = []
+    if state.get("attempted_package") == pkg["fingerprint"] and state.get("attempted_boot", boot) == boot:
+        attempts = state.get("attempts", [])
+        if not attempts:  # migrate the previous single-attempt record
+            previous = state.get("pending_action") or state.get("completed_action") or {}
+            attempts = [previous.get("targets", [])]
+        if not force and (len(attempts) >= 3 or not all(attempts) or
+                          any(identity(p) in group for group in attempts for p in targets)):
+            raise Defer("already_attempted_this_package_review_required")
     if not quiet:
         return "waiting_for_stable_idle"
 
@@ -632,8 +654,12 @@ def evaluate(cfg, state, apply, for_apt=False, *, manual=False, force=False):
     if package_manager_busy() or package()["fingerprint"] != pkg["fingerprint"]:
         raise Defer("package_changed_during_check")
     state["attempted_package"] = pkg["fingerprint"]
+    state["attempted_boot"] = boot
+    state["attempts"] = [*attempts, [identity(p) for p in targets]][-3:]
     state["pending_action"] = {"package": pkg, "targets": [identity(p) for p in targets], "at": time.time()}
     state.pop("idle", None)
+    if remote_target:
+        state["awaiting_remote_reconnect"] = {"at": time.time(), "package": pkg["version"]}
     dump(STATE / "state.json", state)
     for p in targets:
         if p in desktops:
@@ -644,8 +670,6 @@ def evaluate(cfg, state, apply, for_apt=False, *, manual=False, force=False):
             terminate_verified(p, force=True)
         else:
             terminate_verified(p)
-        if p is listener:
-            state["awaiting_remote_reconnect"] = {"at": time.time(), "package": pkg["version"]}
     if launch:
         _, remaining_desktops, remaining_servers = inventory()
         if not remaining_desktops:
@@ -691,6 +715,7 @@ def worker(args):
         print(json.dumps(check, ensure_ascii=False))
         if args.apt_ready and outcome != "apt_ready":
             return 75
-        if args.manual and outcome.startswith("deferred:"):
+        # A current package does not imply that a reconnected client uses it.
+        if args.apply and outcome not in ("healthy_no_stale_targets", "app_not_running_no_action"):
             return 75
         return 0

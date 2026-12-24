@@ -18,7 +18,8 @@ class BundleTests(unittest.TestCase):
     def test_reproducible_self_contained_artifact(self):
         data = bundle.build(ROOT, "example/sysnest")
         self.assertEqual(data, bundle.build(ROOT, "example/sysnest"))
-        self.assertEqual(bundle.inspect(data), {"version": VERSION, "repository": "example/sysnest"})
+        info = bundle.parse_installer((ROOT / "install.sh").read_text())
+        self.assertEqual(bundle.inspect(data), dict(info, repository="example/sysnest"))
         with tempfile.TemporaryDirectory() as td:
             pyz = Path(td) / "sysnest.pyz"
             pyz.write_bytes(data)
@@ -32,16 +33,15 @@ class BundleTests(unittest.TestCase):
         with self.assertRaises(common.Error):
             bundle.inspect(b"this is not a python zipapp")
 
-    def test_github_release_digest_and_origin(self):
-        from io import BytesIO
+    def test_same_revision_conflict_and_repository_change_are_refused(self):
         data = bundle.build(ROOT, "example/sysnest")
-        with patch("urllib.request.build_opener") as create:
-            opener = create.return_value
-            opener.open.side_effect = [BytesIO(f"{bundle.digest(data)}  sysnest.pyz\n".encode()), BytesIO(data)]
-            self.assertEqual(bundle.fetch("example/sysnest"), data)
-            opener.open.side_effect = [BytesIO(b"0" * 64 + b"  sysnest.pyz\n"), BytesIO(data)]
-            with self.assertRaises(common.Error):
-                bundle.fetch("example/sysnest")
+        old = bundle.inspect(data)
+        changed = dict(old, source_sha256="0" * 64)
+        with self.assertRaisesRegex(common.Error, "same revision"):
+            manager.upgrade_needed(old, changed, "other", data)
+        with self.assertRaisesRegex(common.Error, "repository"):
+            manager.upgrade_needed(old, dict(old, repository="fork/sysnest"), bundle.digest(data), data)
+        self.assertFalse(manager.upgrade_needed(old, dict(old, signature="YQ=="), "different zip", data))
 
     def test_privileged_force_is_not_a_noninteractive_shortcut(self):
         with redirect_stdout(StringIO()), patch.object(cli.sys.stdin, "isatty", return_value=False), \
@@ -58,8 +58,8 @@ class BundleTests(unittest.TestCase):
 
     def test_empty_install_menu_and_configured_menu(self):
         for installed, inputs, expected in [
-            (False, ["0"], "安装管理器"), (True, ["0"], "升级管理器本身"),
-            (True, ["bad", "0"], "请输入菜单中的序号"),
+            (False, ["0"], "Install manager"), (True, ["0"], "Idle updates"),
+            (True, ["bad", "0"], "Choose an option"),
         ]:
             output = StringIO()
             with patch.object(Path, "exists", return_value=installed), patch.object(cli, "status"), \
@@ -132,7 +132,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertTrue(manager.install_command(self.old))
             self.assertFalse(manager.install_command(self.old))
             self.assertTrue(manager.install_command(self.new))
-            with self.assertRaisesRegex(common.Error, "降级"):
+            with self.assertRaisesRegex(common.Error, "Downgrades"):
                 manager.install_command(self.old)
         self.assertEqual(manager.verify_command()["version"], "99.0.0")
         self.assertEqual(list(manager.BIN.parent.iterdir()), [manager.BIN])
@@ -150,11 +150,79 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(manager.command_record().exists())
         self.assertEqual(manager.verify()["version"], VERSION)
         self.control.assert_called_with("enable", "--now", manager.TIMER.name)
-        with self.assertRaisesRegex(common.Error, "管理器已安装"):
+        with self.assertRaisesRegex(common.Error, "manager is installed"):
             manager.install_command(self.new)
         self.assertEqual(manager.BIN.read_bytes(), self.old)
         manager.uninstall()
         self.assertFalse(manager.CONFIG.parent.exists())
+
+    def test_rollback_keeps_later_idle_settings_and_consumes_backup(self):
+        manager.install(self.old, self.cfg)
+        manager.upgrade(self.new)
+        manager.set_idle("56")
+        self.control.reset_mock()
+        self.assertEqual(manager.rollback(), VERSION)
+        self.assertEqual(manager.verify()["version"], VERSION)
+        self.assertEqual(manager.BIN.read_bytes(), self.old)
+        self.assertEqual(common.read(manager.CONFIG)["idle_minutes"], 56)
+        self.control.assert_called_once_with("daemon-reload")
+        with self.assertRaisesRegex(common.Error, "No previous"):
+            manager.rollback()
+
+    def test_branch_revision_upgrade_and_rollback_for_both_installations(self):
+        repo = "example/sysnest"
+        old = bundle.build(ROOT, repo)
+        record = bundle.inspect(old)
+        files = {name: (ROOT / name).read_bytes() for name in bundle.FILES}
+        files[".vimrc"] += b'\n" local fixture\n'
+        info = dict(record, source_sha256=bundle.runtime_digest(files), revision=record["revision"] + 1, signature="")
+        new = bundle.pack(files, repo, info)
+        for managed in (False, True):
+            with self.subTest(managed=managed), patch("sysnest.provision.check_platform"):
+                upgrade = manager.upgrade if managed else manager.install_command
+                verify = manager.verify if managed else manager.verify_command
+                if managed:
+                    manager.install(old, self.cfg)
+                else:
+                    manager.install_command(old)
+                self.assertTrue(upgrade(new))
+                self.assertFalse(upgrade(new))
+                self.assertEqual(verify()["source_sha256"], info["source_sha256"])
+                with self.assertRaisesRegex(common.Error, "Downgrades"):
+                    upgrade(old)
+                if managed:
+                    manager.set_idle("35")
+                self.assertEqual(manager.rollback(), bundle.label(record))
+                self.assertEqual(manager.BIN.read_bytes(), old)
+                self.assertEqual(verify()["revision"], record["revision"])
+                self.assertEqual(verify()["source_sha256"], record["source_sha256"])
+                if managed:
+                    self.assertEqual(common.read(manager.CONFIG)["idle_minutes"], 35)
+                    manager.uninstall()
+                else:
+                    manager.uninstall_command()
+
+    def test_failed_self_test_does_not_consume_standalone_backup(self):
+        with patch("sysnest.provision.check_platform"):
+            manager.install_command(self.old)
+            manager.install_command(self.new)
+        self.assertEqual(manager.previous_file().stat().st_mode & 0o777, 0o600)
+        with patch.object(manager, "run", return_value="bad version"), self.assertRaises(common.Error):
+            manager.rollback()
+        self.assertEqual(manager.verify_command()["version"], "99.0.0")
+        self.assertEqual(manager.rollback(), VERSION)
+        self.assertEqual(manager.verify_command()["version"], VERSION)
+        self.assertEqual(manager.BIN.read_bytes(), self.old)
+
+    def test_modified_recovery_file_blocks_rollback(self):
+        manager.install(self.old, self.cfg)
+        manager.upgrade(self.new)
+        backup = manager.previous()
+        backup["sha256"] = "0" * 64
+        common.write(manager.previous_file(), backup, 0o600)
+        with self.assertRaisesRegex(common.Error, "Invalid recovery"):
+            manager.rollback()
+        self.assertEqual(manager.verify()["version"], "99.0.0")
 
     def test_failed_command_upgrade_restores_prior_binary_and_record(self):
         manager.install_command(self.old)
@@ -177,7 +245,7 @@ class LifecycleTests(unittest.TestCase):
     def test_command_never_overwrites_foreign_or_modified_files(self):
         manager.BIN.parent.mkdir()
         manager.BIN.symlink_to("unrelated")
-        with self.assertRaisesRegex(common.Error, "已有"):
+        with self.assertRaisesRegex(common.Error, "already exists"):
             manager.install_command(self.old)
         self.assertTrue(manager.BIN.is_symlink())
         manager.BIN.unlink()
@@ -185,7 +253,7 @@ class LifecycleTests(unittest.TestCase):
         manager.BIN.write_bytes(b"locally changed")
         for operation in (lambda: manager.install_command(self.new),
                           lambda: manager.install(self.old, self.cfg), manager.uninstall_command):
-            with self.assertRaisesRegex(common.Error, "不符"):
+            with self.assertRaisesRegex(common.Error, "does not match"):
                 operation()
         self.assertEqual(manager.BIN.read_bytes(), b"locally changed")
 
@@ -203,7 +271,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(manager.verify()["version"], "99.0.0")
         self.assertEqual(common.read(manager.CONFIG)["idle_minutes"], 42)
         self.control.assert_called_once_with("daemon-reload")
-        with self.assertRaisesRegex(common.Error, "降级"):
+        with self.assertRaisesRegex(common.Error, "Downgrades"):
             manager.upgrade(self.old)
         # Neither an unknown file nor an external target is owned by sysnest.
         note = self.root / "note"
@@ -231,7 +299,7 @@ class LifecycleTests(unittest.TestCase):
     def test_existing_file_or_broken_link_is_untouched(self):
         manager.BIN.parent.mkdir()
         manager.BIN.symlink_to("someone-elses-command")
-        with self.assertRaisesRegex(common.Error, "已有"):
+        with self.assertRaisesRegex(common.Error, "already exists"):
             manager.install(self.old, self.cfg)
         self.assertTrue(manager.BIN.is_symlink())
         self.control.assert_not_called()
@@ -240,7 +308,7 @@ class LifecycleTests(unittest.TestCase):
         manager.install(self.old, self.cfg)
         manager.TIMER.write_text("local modification")
         for operation in (lambda: manager.upgrade(self.new), manager.uninstall):
-            with self.assertRaisesRegex(common.Error, "本地修改"):
+            with self.assertRaisesRegex(common.Error, "local changes"):
                 operation()
         self.assertEqual(manager.TIMER.read_text(), "local modification")
 

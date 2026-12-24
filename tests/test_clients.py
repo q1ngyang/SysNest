@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from sysnest import apt, cli, common, guard, manager
+from sysnest import app_menu, apt, catalog, cli, common, guard, manager
 from sysnest.common import AG, APPS, CHAT, Error
 
 
@@ -42,10 +42,24 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(parser.parse_args(["client", AG]).choice, AG)
         self.assertEqual(parser.parse_args(["apps", "all", "--yes"]).choice, "all")
         self.assertEqual(parser.parse_args(["update", "--app", AG]).app, AG)
-        with patch.object(Path, "exists", return_value=False), patch("builtins.input", side_effect=["a", "2", "", "0"]), \
+        with patch.object(Path, "exists", return_value=False), patch("builtins.input", side_effect=["a", "2", "1", "0", "0", "0"]), \
+                patch.object(catalog, "detect", return_value=catalog.Local("", "APT")), \
+                patch.object(catalog, "latest", return_value="2.0"), \
                 patch.object(cli, "client", return_value=0) as client, redirect_stdout(StringIO()):
             self.assertEqual(cli.menu(parser), 0)
             client.assert_called_once_with(AG, None)
+
+    def test_combined_install_only_on_command_line(self):
+        self.addCleanup(common.set_language, common.language())
+        for lang, label in (("en", "Install ChatGPT and Antigravity App"),
+                            ("zh", "安装 ChatGPT 和 Antigravity App")):
+            common.set_language(lang)
+            with redirect_stdout(StringIO()) as output:
+                app_menu.index()
+            self.assertNotIn(label, output.getvalue())
+            self.assertIn("6  Oh My Zsh", output.getvalue())
+            args = cli.parser().parse_args(["client", "all"])
+            self.assertEqual(common.targets(args.choice), (CHAT, AG))
 
     def test_app_installer_cannot_be_forced_by_plain_stdin(self):
         with patch.object(apt, "present", return_value=False), patch.object(apt, "architecture"), \
@@ -135,15 +149,18 @@ class GoogleTests(unittest.TestCase):
     def test_independent_status_and_retry_on_failure(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(apt, "STATE", Path(tmp)), \
                 patch.object(apt, "load_config", return_value={"apps": "all"}), \
-                patch.object(apt, "check", side_effect=[Error("offline"), "up_to_date"]) as check, \
+                patch.object(apt, "present", return_value=True), \
+                patch.object(apt, "check", side_effect=[Error("offline", "网络不可用"), "up_to_date"]) as check, \
                 redirect_stdout(StringIO()):
             self.assertEqual(apt.worker("auto"), 1)
             self.assertEqual([c.args[-1] for c in check.call_args_list], list(APPS))
             self.assertEqual(common.read(apt.status_file(CHAT))["error"], "offline")
+            self.assertEqual(common.read(apt.status_file(CHAT))["error_zh"], "网络不可用")
             self.assertNotIn("failure_at", common.read(apt.status_file(AG)))
             self.assertEqual(common.read(apt.status_file(AG))["outcome"], "up_to_date")
             check.side_effect = ["waiting_for_idle", "upgraded"]
             self.assertEqual(apt.worker("update"), 75)
+            self.assertNotIn("error_zh", common.read(apt.status_file(CHAT)))
             self.assertEqual(common.read(apt.status_file(AG))["last_manual"]["outcome"], "upgraded")
 
     def test_cache_and_sources_do_not_overlap(self):
@@ -270,7 +287,7 @@ class BootstrapTests(unittest.TestCase):
                     stack.enter_context(patch.object(apt, name, return_value=value))
                 shell = stack.enter_context(patch.object(apt, "run", side_effect=["", good, second, ""]))
                 if second == changed:
-                    with self.assertRaisesRegex(Error, "计划发生变化"):
+                    with self.assertRaisesRegex(Error, "plan changed"):
                         apt.install_client({}, AG, lambda _: confirm)
                 else:
                     self.assertIs(apt.install_client({}, AG, lambda _: confirm), confirm)

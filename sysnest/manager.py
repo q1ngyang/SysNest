@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Root-only installation and service lifecycle for a single-host deployment."""
 from contextlib import contextmanager
+import base64
+from io import BytesIO
 import os
 from pathlib import Path
 import re
 import signal
 import subprocess
 import sys
+import zipfile
 
 from . import apt, bundle
 from .common import (AG, APPS, BIN, CHAT, CONFIG, MANIFEST, NAME, PACKAGE, PYTHON, SERVICE, STATE,
                      SYSTEMCTL, TIMER, UNITS, Error, account, ensure_dir, load_config,
-                     managed, minutes, read, run, targets, trusted, write)
+                     language, managed, minutes, read, run, targets, tr, trusted, write)
 
 SERVICE_DATA = f"""[Unit]
 Description=SysNest - update managed applications when idle
@@ -54,16 +57,19 @@ def unit_status(verb):
 def platform_check(apps=()):
     os_release = Path("/etc/os-release").read_text()
     if not re.search(r'^ID="?(debian|ubuntu)"?$', os_release, re.M):
-        raise Error("仅支持 Debian 或 Ubuntu。")
+        raise Error("Only Debian and Ubuntu are supported.", "仅支持 Debian 或 Ubuntu。")
     if not Path("/run/systemd/system").is_dir() or Path("/proc/1/comm").read_text().strip() != "systemd":
-        raise Error("需要以 systemd 为 PID 1 的系统，包括启用了 systemd 的 LXC。")
+        raise Error("Idle updates need systemd as PID 1, including inside LXC.",
+                    "需要以 systemd 为 PID 1 的系统，包括启用了 systemd 的 LXC。")
     if sys.version_info < (3, 10) or not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
-        raise Error("需要 Python 3.10 以上版本以及 pidfd 支持。")
+        raise Error("Python 3.10 or newer and pidfd support are required.",
+                    "需要 Python 3.10 以上版本以及 pidfd 支持。")
     with_pid = os.pidfd_open(os.getpid())
     os.close(with_pid)
     for path in (Path("/usr/bin/systemd-run"), Path("/usr/bin/apt-get"), Path("/usr/bin/dpkg-deb")):
         if not path.is_file() or not os.access(path, os.X_OK):
-            raise Error(f"缺少 {path}，请先检查 APT、dpkg 和 systemd。")
+            raise Error(f"Missing {path}. Check APT, dpkg and systemd.",
+                        f"缺少 {path}，请先检查 APT、dpkg 和 systemd。")
     for app in apps:
         apt.ready(app)
     return apt.architecture()
@@ -72,10 +78,10 @@ def platform_check(apps=()):
 def cache_location(cache_base):
     base = Path(cache_base)
     if not base.is_absolute() or ".." in base.parts or base == Path("/"):
-        raise Error("缓存父目录需要使用绝对路径。")
+        raise Error("Use an absolute path for the cache parent directory.", "缓存父目录需要使用绝对路径。")
     mount = next(p for p in [base, *base.parents] if p.is_mount())
     if mount == Path("/") and (base.is_relative_to("/mnt") or base.is_relative_to("/media")):
-        raise Error("外置缓存盘未挂载，已停止。")
+        raise Error("The external cache volume is not mounted. Stopping.", "外置缓存盘未挂载，已停止。")
     return {"cache_base": str(base), "cache_mount": str(mount)}
 
 
@@ -84,7 +90,7 @@ def configuration(name, idle, cache_base, codex_home=None, apps=CHAT):
     targets(apps)
     home = Path(codex_home or Path(user.pw_dir) / ".codex")
     if not home.is_absolute() or ".." in home.parts:
-        raise Error("CODEX_HOME 必须是绝对路径。")
+        raise Error("CODEX_HOME must be an absolute path.", "CODEX_HOME 必须是绝对路径。")
     return {"schema": 1, "project": NAME, "user": user.pw_name, "uid": user.pw_uid,
             "gid": user.pw_gid, "home": user.pw_dir, "codex_home": str(home),
             "idle_minutes": minutes(idle), "apps": apps, **cache_location(cache_base)}
@@ -105,7 +111,8 @@ def verify():
         trusted(path)
     old = read(MANIFEST)
     if old.get("project") != NAME or old.get("files") != file_hashes():
-        raise Error("安装文件已被本地修改，已停止以保留修改。请先备份并恢复原文件。")
+        raise Error("Installed files have local changes. Back them up and restore the originals before continuing.",
+                    "安装文件已被本地修改，已停止以保留修改。请先备份并恢复原文件。")
     return old
 
 
@@ -121,6 +128,80 @@ def command_record():
     return CONFIG.with_name("command.json")
 
 
+def previous_file():
+    return CONFIG.with_name("previous.json")
+
+
+def package_info(record):
+    if "revision" in record:
+        return dict(bundle.update_fields(record), repository=record["repository"])
+    return {"version": record["version"], "repository": record["repository"]}
+
+
+def snapshot(old):
+    """A single root-owned recovery point, independent of later config edits."""
+    if os.path.lexists(previous_file()):
+        previous()
+    data = BIN.read_bytes()
+    result = dict(package_info(old), project=NAME,
+                  binary=base64.b64encode(data).decode(), sha256=bundle.digest(data))
+    with zipfile.ZipFile(BytesIO(data)) as archive:
+        result["supports_updates"] = "sysnest/schedule.py" in archive.namelist()
+    if MANIFEST.exists():
+        result["units"] = [base64.b64encode(p.read_bytes()).decode() for p in (SERVICE, TIMER)]
+        result["unit_hashes"] = [old["files"][str(p)] for p in (SERVICE, TIMER)]
+    return result
+
+
+def previous():
+    path = previous_file()
+    if not os.path.lexists(path):
+        raise Error("No previous version is available.", "没有可回退的上一版本。")
+    trusted(path)
+    saved = read(path)
+    if (not isinstance(saved, dict) or saved.get("project") != NAME or "binary" not in saved
+            or bundle.digest(base64.b64decode(saved["binary"], validate=True)) != saved.get("sha256")
+            or ("units" in saved and (len(saved["units"]) != 2 or saved.get("unit_hashes") != [
+                bundle.digest(base64.b64decode(raw, validate=True)) for raw in saved["units"]]))):
+        raise Error("Invalid recovery file. Stopping.", "回退文件校验失败，已停止。")
+    bundle.version(saved["version"])
+    return saved
+
+
+def rollback():
+    managed_install = MANIFEST.exists()
+    current = verify() if managed_install else verify_command()
+    saved = previous()
+    meta = package_info(saved)
+    if bundle.order(meta) >= bundle.order(current):
+        raise Error("Recovery version is not older.", "备份版本不早于当前版本。")
+    with transaction() if managed_install else command_transaction():
+        write(BIN, base64.b64decode(saved["binary"], validate=True), 0o755)
+        if run([PYTHON, "-IB", BIN, "--version"]).strip() != saved["version"]:
+            raise Error("Rollback self-test failed.", "回退自检失败。")
+        if managed_install:
+            # A standalone backup can predate enabling app management.
+            if "units" in saved:
+                for path, raw in zip((SERVICE, TIMER), saved["units"], strict=True):
+                    write(path, base64.b64decode(raw, validate=True))
+            else:
+                run([PYTHON, "-IB", BIN, "_units"])
+            write(MANIFEST, manifest(meta))
+            systemctl("daemon-reload")
+            verify()
+        else:
+            write(command_record(), dict(meta, project=NAME, sha256=saved["sha256"]))
+            verify_command()
+        previous_file().unlink()
+    return bundle.label(meta)
+
+
+def remove_previous():
+    if os.path.lexists(previous_file()):
+        previous()
+        previous_file().unlink()
+
+
 def verify_command():
     """A standalone command has no client settings, timer or systemd dependency."""
     for path in (command_record(), BIN):
@@ -129,7 +210,8 @@ def verify_command():
     record = read(command_record())
     if (record.get("project") != NAME or record.get("sha256") != bundle.digest(BIN.read_bytes())
             or os.path.lexists(MANIFEST) or os.path.lexists(CONFIG)):
-        raise Error("独立命令与安装记录不符，已保留现有文件。")
+        raise Error("The standalone command does not match its record. Existing files were preserved.",
+                    "独立命令与安装记录不符，已保留现有文件。")
     return record
 
 
@@ -157,21 +239,26 @@ def install_command(data):
     meta = bundle.inspect(data)
     record = command_record()
     if os.path.lexists(MANIFEST):
-        raise Error("闲时更新管理器已安装，请从新版菜单选择 9 升级。")
+        raise Error("The idle update manager is installed. Choose V > 3 in the new menu to upgrade.",
+                    "闲时更新管理器已安装，请从新版菜单选择 V > 3 升级。")
     if os.path.lexists(record):
         old = verify_command()
         if not upgrade_needed(old, meta, old["sha256"], data):
             return False
     elif os.path.lexists(BIN) or os.path.lexists(CONFIG.parent):
-        raise Error(f"已有同名命令或配置目录，请核对 {BIN} 和 {CONFIG.parent}。")
+        raise Error(f"A command or configuration directory already exists. Check {BIN} and {CONFIG.parent}.",
+                    f"已有同名命令或配置目录，请核对 {BIN} 和 {CONFIG.parent}。")
     ensure_dir(BIN.parent)
     ensure_dir(record.parent)
+    backup = snapshot(old) if record.exists() else None
     with command_transaction():
         write(BIN, data, 0o755)
         if run([PYTHON, "-IB", BIN, "--version"]).strip() != meta["version"]:
-            raise Error("命令安装后版本校验失败。")
+            raise Error("Command version check failed after installation.", "命令安装后版本校验失败。")
         write(record, dict(meta, project=NAME, sha256=bundle.digest(data)))
         verify_command()
+        if backup:
+            write(previous_file(), backup, 0o600)
     return True
 
 
@@ -180,6 +267,7 @@ def uninstall_command():
     with command_transaction():
         BIN.unlink()
         command_record().unlink()
+        remove_previous()
     clean_empty((CONFIG.parent,))
 
 
@@ -223,16 +311,18 @@ def preflight(data, cfg):
     if os.path.lexists(command_record()):
         old = verify_command()
         if old["sha256"] != bundle.digest(data):
-            raise Error("请使用已安装的 sysnest 命令开启闲时更新，或先更新独立命令。")
+            raise Error("Enable idle updates from the installed sysnest command or update the standalone command first.",
+                        "请使用已安装的 sysnest 命令开启闲时更新，或先更新独立命令。")
     else:
         reserved.extend((BIN, CONFIG.parent))
     for p in reserved:
         if os.path.lexists(p):
-            raise Error(f"已有文件或目录 {p}，安装不会覆盖。已安装时请选择升级脚本。")
+            raise Error(f"{p} already exists. Use the upgrade option for an existing installation.",
+                        f"已有文件或目录 {p}，安装不会覆盖。已安装时请选择升级脚本。")
     for unit in (SERVICE, TIMER):
         fragment = run([SYSTEMCTL, "show", "--property=FragmentPath", "--value", unit.name]).strip()
         if fragment:
-            raise Error(f"存在同名系统单元 {fragment}")
+            raise Error(f"A system unit already exists at {fragment}.", f"存在同名系统单元 {fragment}")
     return meta
 
 
@@ -243,7 +333,7 @@ def deploy(data, cfg, meta):
     write(TIMER, TIMER_DATA)
     write(MANIFEST, manifest(meta))
     if run([PYTHON, "-IB", BIN, "--version"]).strip() != meta["version"]:
-        raise Error("安装后版本校验失败。")
+        raise Error("Version check failed after installation.", "安装后版本校验失败。")
 
 
 def install(data, cfg):
@@ -265,14 +355,16 @@ def install(data, cfg):
 
 
 def upgrade_needed(old, meta, current_hash, data):
-    if bundle.version(meta["version"]) < bundle.version(old["version"]):
-        raise Error("拒绝降级。")
+    if bundle.order(meta) < bundle.order(old):
+        raise Error("Downgrades are not allowed.", "拒绝降级。")
     if old["repository"] and meta["repository"] != old["repository"]:
-        raise Error("发行包来源与原安装不匹配。")
-    if old["version"] == meta["version"]:
-        if current_hash == bundle.digest(data):
+        raise Error("The update repository differs from the original installation.", "更新仓库与原安装不匹配。")
+    if bundle.order(old) == bundle.order(meta):
+        # A signature or compression change alone is not a new runtime.
+        if current_hash == bundle.digest(data) or (old.get("source_sha256")
+                                                  and old["source_sha256"] == meta.get("source_sha256")):
             return False
-        raise Error("版本号相同但文件内容不同，请使用更高版本。")
+        raise Error("Different contents at the same revision.", "同一修订号对应不同内容，已停止。")
     return True
 
 
@@ -281,14 +373,17 @@ def upgrade(data):
     meta = bundle.inspect(data)
     if not upgrade_needed(old, meta, old["files"][str(BIN)], data):
         return False
+    backup = snapshot(old)
     with transaction():
         write(BIN, data, 0o755)
         if run([PYTHON, "-IB", BIN, "--version"]).strip() != meta["version"]:
-            raise Error("升级后版本校验失败。")
+            raise Error("Version check failed after upgrade.", "升级后版本校验失败。")
         # Let the new, approved package supply its own unit definitions.
-        run([PYTHON, "-IB", BIN, "_units"])
+        run([PYTHON, "-IB", BIN, "--lang", language(), "_units"])
         write(MANIFEST, manifest(meta))
         systemctl("daemon-reload")
+        verify()
+        write(previous_file(), backup, 0o600)
     return True
 
 
@@ -332,7 +427,7 @@ def clean_cache(cache, app):
         clean_empty((d / "partial", d / "auxfiles", d))
     clean_empty((cache / "tmp", cache))
     if cache.exists():
-        print(f"保留未识别或未清空的缓存目录 {cache}")
+        print(tr(f"Keeping unrecognized or nonempty cache directory {cache}", f"保留未识别或未清空的缓存目录 {cache}"))
 
 
 def uninstall():
@@ -343,6 +438,7 @@ def uninstall():
         for p in (*MANAGED, MANIFEST):
             p.unlink()
         systemctl("daemon-reload")
+        remove_previous()
     # Runtime has a trusted parent, but belongs to a different uid. Only
     # unlink specifically named entries. Never follow links into a home.
     runtime = STATE / "runtime"
@@ -358,4 +454,4 @@ def uninstall():
         for app in reversed(APPS):
             clean_cache(apt.cache_dir(cfg, app), app)
     except (OSError, Error) as exc:
-        print(f"管理器已卸载，缓存未清理。{exc}")
+        print(tr(f"Manager removed. Could not clean the cache. {exc}", f"管理器已卸载，缓存未清理。{exc}"))

@@ -7,7 +7,9 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 
 NAME = "sysnest"
@@ -43,17 +45,101 @@ AG_EXE = Path("/opt/Antigravity/antigravity-app")
 EXECUTABLES = {CHAT: (APP, CLI), AG: (AG_EXE, AG_EXE.parent / "resources/bin/language_server")}
 
 
+# Resolve UI preferences before sudo or APT changes the environment. Never send control sequences to probe a remote font.
+_language = "en"
+
+
+def detect_language():
+    locale = next((os.environ[k] for k in ("LC_ALL", "LC_MESSAGES", "LANG") if os.getenv(k)), "")
+    term = os.getenv("TERM", "")
+    # A valid UTF-8 terminal can display Chinese even on a minimal C.UTF-8
+    # image. With no terminal hint, require a Chinese locale.
+    if (not re.fullmatch(r"(?:[a-z]{2}(?:_[a-z]{2})?|C)\.utf-?8", locale, re.I | re.ASCII)
+            or term in ("linux", "dumb", "unknown")
+            or (not term and not locale.lower().startswith("zh"))
+            or (sys.stdout.encoding or "").lower().replace("-", "") != "utf8"):
+        return "en"
+    try:
+        # An inherited LANG does not mean the locale exists on this host.
+        result = subprocess.run(["/usr/bin/locale", "charmap"], capture_output=True, timeout=2,
+                                stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return "en"
+    return "zh" if not (result.returncode or result.stderr) and result.stdout.strip() == b"UTF-8" else "en"
+
+
+def set_language(value=None):
+    global _language
+    if value is None:
+        value = os.environ.get("SYSNEST_LANG") or "auto"
+    if value == "auto":
+        value = detect_language()
+    _language = "zh" if value == "zh" else "en"
+
+
+def language():
+    return _language
+
+
+def tr(en, zh):
+    return zh if language() == "zh" else display(en)
+
+
+def display(value):
+    """Keep external diagnostics, paths and old state readable on ASCII terminals."""
+    text = str(value)
+    if language() == "en" and not text.isascii():
+        return text.encode("ascii", "backslashreplace").decode("ascii")
+    return text
+
+
+def ask(en, zh, default="", *, draw=None):
+    """Redraw the current step in place. Never treat a language choice as consent."""
+    while True:
+        if draw:
+            draw()
+        suffix = f" [{default}]" if default else ""
+        prompt = f"{tr(en, zh)}{suffix}  [L] Language > "
+        answer = input(display(prompt)).strip()
+        if answer.lower() != "l":
+            return answer or default
+        print("  [1] English (ASCII)    [2] Chinese (UTF-8)    [0] Back")
+        choice = input("Language > ").strip().lower()
+        if choice in ("1", "en", "2", "zh"):
+            set_language("en" if choice in ("1", "en") else "zh")
+
+
 class Error(RuntimeError):
-    """Expected operator-facing error."""
+    """Retain both descriptions when a scheduled task records a diagnostic."""
+
+    def __init__(self, en, zh=None):
+        self.en, self.zh = en, zh or en
+        super().__init__(tr(self.en, self.zh))
 
 
 class Busy(Error):
     pass
 
 
+def diagnostic(exc):
+    """Keep the exact command and exit status when translating process errors."""
+    if isinstance(exc, (subprocess.CalledProcessError, subprocess.TimeoutExpired)):
+        command = exc.cmd if isinstance(exc.cmd, str) else shlex.join(map(str, exc.cmd))
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return Error(f"{command} timed out after {exc.timeout} seconds.",
+                         f"命令 {command} 在 {exc.timeout} 秒后超时。")
+        return Error(f"{command} exited with status {exc.returncode}.",
+                     f"命令 {command} 执行失败，退出码 {exc.returncode}。")
+    if isinstance(exc, FileNotFoundError) and exc.filename:
+        return Error(str(exc), f"找不到文件或目录 {exc.filename}。")
+    if isinstance(exc, PermissionError) and exc.filename:
+        return Error(str(exc), f"无权访问 {exc.filename}。")
+    return exc
+
+
 def targets(choice):
     if choice not in CHOICES:
-        raise Error("请选择 ChatGPT、Antigravity App 或两者。")
+        raise Error("Select ChatGPT, Antigravity App or both.", "请选择 ChatGPT、Antigravity App 或两者。")
     return APPS if choice == "all" else (choice,)
 
 
@@ -82,16 +168,26 @@ def trusted(path, *, directory=False):
     st = path.lstat()
     kind = stat.S_ISDIR if directory else stat.S_ISREG
     if st.st_uid != 0 or st.st_mode & 0o022 or not kind(st.st_mode):
-        raise Error(f"拒绝使用非 root 所有、可被其他用户改写或类型异常的路径 {path}")
+        raise Error(f"Refusing {path}. Check its type, root ownership and write permissions.",
+                    f"拒绝使用非 root 所有、可被其他用户改写或类型异常的路径 {path}")
 
 
 def ensure_dir(directory):
     """Never follow links or descend into a user-controlled directory as root."""
     if not directory.is_absolute() or ".." in directory.parts:
-        raise Error("目录必须为绝对路径，且不能包含 ..")
+        raise Error("Use an absolute directory path without '..'.", "目录必须为绝对路径，且不能包含 ..")
     for path in [*reversed(directory.parents), directory]:
         path.mkdir(mode=0o755, exist_ok=True)
         trusted(path, directory=True)
+
+
+def exchange(first, second):
+    """Atomically swap staged and installed directories with Linux RENAME_EXCHANGE."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(-100, os.fsencode(first), -100, os.fsencode(second), 2):
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
 
 
 def write(path, content, mode=0o644):
@@ -119,7 +215,7 @@ def exclusive():
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise Busy("另一项检查或安装正在运行，请稍候再试。") from exc
+            raise Busy("Another check or installation is running. Try again later.", "另一项检查或安装正在运行，请稍候再试。") from exc
         yield
     finally:
         os.close(fd)
@@ -127,7 +223,7 @@ def exclusive():
 
 def minutes(value):
     if not re.fullmatch(r"[0-9]{1,4}", str(value)) or not 1 <= int(value) <= 1440:
-        raise Error("空闲时长须为 1 至 1440 的整数分钟。")
+        raise Error("Enter a whole number of idle minutes from 1 to 1440.", "空闲时长须为 1 至 1440 的整数分钟。")
     return int(value)
 
 
@@ -135,9 +231,10 @@ def account(name):
     try:
         user = pwd.getpwnam(name)
     except KeyError as exc:
-        raise Error(f"系统用户不存在 {name}") from exc
+        raise Error(f"No such user: {name}", f"系统用户不存在 {name}") from exc
     if user.pw_uid == 0 or user.pw_gid == 0 or user.pw_dir in ("/", "/nonexistent") or not Path(user.pw_dir).is_dir():
-        raise Error("请选择日常使用客户端的普通用户，不能使用 root。")
+        raise Error("Choose the regular account that uses the apps. Root is not allowed.",
+                    "请选择日常使用客户端的普通用户，不能使用 root。")
     return user
 
 
@@ -146,10 +243,11 @@ def load_config():
     trusted(CONFIG)
     cfg = read(CONFIG)
     if cfg.get("schema") != 1 or cfg.get("project") != NAME:
-        raise Error("配置版本不兼容，请先检查配置。")
+        raise Error("Unsupported configuration version. Check the configuration file.", "配置版本不兼容，请先检查配置。")
     user = account(cfg["user"])
     if (user.pw_uid, user.pw_gid, user.pw_dir) != (cfg["uid"], cfg["gid"], cfg["home"]):
-        raise Error("配置中的用户、用户组或主目录已经改变，请重新配置。")
+        raise Error("The configured user, group or home directory changed. Reconfigure the manager.",
+                    "配置中的用户、用户组或主目录已经改变，请重新配置。")
     minutes(cfg["idle_minutes"])
     managed(cfg)
     return cfg

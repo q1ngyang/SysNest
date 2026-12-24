@@ -62,7 +62,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ["debian:13-slim", "ubuntu:24.04"]
+        image: ["debian:12-slim", "debian:13-slim", "ubuntu:22.04", "ubuntu:24.04", "ubuntu:26.04"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,38 +74,7 @@ jobs:
           set -eu
           # Use the checked-out revision for both downloads, including on pull requests.
           stage=$(mktemp -d "$RUNNER_TEMP/sysnest.XXXXXXXX")
+          # The unprivileged installer also reads the checked-out fixtures.
+          chmod 755 "$stage"
           git archive --format=zip --prefix=SysNest-master/ -o "$stage/source.zip" HEAD
-          sed 's|https://codeload.github.com/q1ngyang/SysNest/zip/refs/heads/master|file:///setup/source.zip|' install.sh > "$stage/install.sh"
-          grep -m1 '^sh -c ' README.md | sed 's|https://raw.githubusercontent.com/q1ngyang/SysNest/master/install.sh|file:///setup/install.sh|' > "$stage/first-run.sh"
-          test -s "$stage/first-run.sh"
-          python3 - "$stage" <<'PY'
-          import os, pty, sys
-          seen = bytearray()
-          def read_menu(fd):
-              data = os.read(fd, 4096)
-              seen.extend(data)
-              if '请选择'.encode() in seen:
-                  os.write(fd, b'0\n')
-                  seen.clear()
-                  read_menu.opened = True
-              return data
-          read_menu.opened = False
-          check = """
-          test ! -x /usr/bin/git
-          test ! -x /usr/bin/python3
-          test ! -x /usr/bin/curl
-          sh /setup/first-run.sh
-          test ! -x /usr/bin/git
-          test ! -e /etc/systemd/system/sysnest-update.timer
-          test -f /etc/sysnest/command.json
-          sysnest init --dry-run
-          sh /setup/install.sh --no-start
-          sysnest uninstall --yes
-          test ! -e /usr/local/bin/sysnest
-          test ! -e /etc/sysnest/command.json
-          """
-          args = ["docker", "run", "--rm", "-it", "-e", "DEBIAN_FRONTEND=noninteractive",
-                  "-v", sys.argv[1] + ":/setup:ro", os.environ["IMAGE"], "sh", "-ec", check]
-          result = pty.spawn(args, master_read=read_menu)
-          assert os.waitstatus_to_exitcode(result) == 0 and read_menu.opened
-          PY
+          python3 -B tests/installer_pty.py "$stage"

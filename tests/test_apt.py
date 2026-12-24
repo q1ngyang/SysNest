@@ -19,7 +19,7 @@ class PackageStatusTests(unittest.TestCase):
         with patch.object(apt, "other_account_active", return_value=False), patch.object(subprocess, "run") as run:
             cfg = dict(uid=1278, gid=5681, user="alice", home="/srv/alice", codex_home="/srv/alice/.codex")
             run.return_value.returncode = 1
-            with self.assertRaisesRegex(apt.Error, "用户进程"):
+            with self.assertRaisesRegex(apt.Error, "User process"):
                 apt.probe(cfg)
             self.assertEqual(run.call_args.kwargs["user"], 1278)
             self.assertEqual(run.call_args.kwargs["extra_groups"], [])
@@ -48,6 +48,13 @@ class PackagePolicyTests(unittest.TestCase):
     def installs(self):
         return [call for call in self.run.call_args_list if "install" in call.args[0]]
 
+    def test_current_package_does_not_mask_pending_reconnect(self):
+        self.candidate.return_value = "26.1.0"
+        self.probe.return_value = False
+        self.assertEqual(apt.check({}, {}, "auto"), "runtime_deferred")
+        self.assertEqual(apt.check({}, {}, "recover"), "runtime_deferred")
+        self.assertFalse(self.installs())
+
     def test_busy_never_installs(self):
         self.probe.return_value = False
         self.assertEqual(apt.check({}, {}, "auto"), "waiting_for_idle")
@@ -74,7 +81,7 @@ class PackagePolicyTests(unittest.TestCase):
         self.assertEqual(self.probe.call_args.kwargs, {"manual": True, "force": True, "recover": True})
 
     def test_unknown_mode_is_rejected(self):
-        with self.assertRaisesRegex(apt.Error, "未知操作"):
+        with self.assertRaisesRegex(apt.Error, "Unknown operation"):
             apt.check({}, {}, "unknown")
         self.probe.assert_not_called()
 
@@ -118,7 +125,7 @@ class PackagePolicyTests(unittest.TestCase):
         for extra in ("Inst other", "Conf other", "Remv other", "Purg other"):
             self.run.side_effect = None
             self.run.return_value = "Inst chatgpt [old] (new)\nConf chatgpt (new)\n" + extra
-            with self.assertRaisesRegex(apt.Error, "其他软件包"):
+            with self.assertRaisesRegex(apt.Error, "other packages"):
                 apt.plan("26.2.0", [])
 
     def test_apt_failure_stops_the_upgrade(self):

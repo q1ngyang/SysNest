@@ -240,8 +240,12 @@ class RecoveryTests(unittest.TestCase):
         stale = self.stack.enter_context(patch.object(guard, "stale", return_value=False))
         rpc = self.stack.enter_context(patch.object(guard, "Rpc"))
         rpc.return_value.pid = self.proc["pid"]
+        self.stack.enter_context(patch.object(guard, "command", return_value="codex-cli 2.0"))
+        rpc.return_value.server_info = {"userAgent": "codex/2.0 linux"}
+        rpc.return_value.call.return_value = {"data": [{"id": "model"}]}
         self.assertEqual(guard.evaluate(self.cfg, self.state, True, manual=True, force=True),
                          "healthy_no_stale_targets")
+        self.assertEqual(self.state["remote_verified"]["server"], "2.0")
         self.mocks["terminate_verified"].assert_not_called()
         stale.return_value = True
         rpc.return_value.pid += 1
@@ -314,6 +318,48 @@ class RecoveryTests(unittest.TestCase):
             self.assertFalse(guard.detached_parent(p))
             stat.return_value.st_uid = uid + 1
             self.assertFalse(guard.detached_parent(p))
+
+    def test_new_listener_same_package_gets_own_bounded_attempt(self):
+        self.mocks["choose_targets"].return_value = []
+        with patch.object(guard, "stale", return_value=True):
+            for start in (200, 300, 400):
+                proc = {**self.proc, "start": start}
+                self.mocks["remote_listener"].return_value = proc
+                self.mocks["inventory"].return_value = ({22: proc}, [], [proc])
+                self.assertIn("retired", guard.evaluate(self.cfg, self.state, True, manual=True))
+            proc = {**self.proc, "start": 500}
+            self.mocks["remote_listener"].return_value = proc
+            self.mocks["inventory"].return_value = ({22: proc}, [], [proc])
+            with self.assertRaisesRegex(guard.Defer, "already_attempted"):
+                guard.evaluate(self.cfg, self.state, True, manual=True)
+        self.assertEqual(self.mocks["terminate_verified"].call_count, 3)
+
+    def test_reconnect_must_match_cli_and_peer_even_when_prior_check_was_cached(self):
+        self.state["awaiting_remote_reconnect"] = {"package": "test"}
+        self.state["remote_verified"] = {"process": guard.identity(self.proc), "boot": guard.boot_id(),
+                                         "package": "test", "fingerprint": self.pkg["fingerprint"]}
+        with patch.object(guard, "Rpc") as connect, patch.object(guard, "command", return_value="codex-cli 2.0"):
+            rpc = connect.return_value
+            rpc.pid = self.proc["pid"]
+            rpc.call.return_value = {"data": [{"id": "model"}]}
+            rpc.server_info = {"userAgent": "codex/1.0 linux"}
+            with self.assertRaisesRegex(guard.Defer, "unverified_remote"):
+                guard.verify_remote(self.proc, self.state, self.pkg)
+            self.assertIn("awaiting_remote_reconnect", self.state)
+            self.assertNotIn("remote_verified", self.state)
+            rpc.server_info = {"userAgent": "codex/2.0 linux"}
+            guard.verify_remote(self.proc, self.state, self.pkg)
+        self.assertNotIn("awaiting_remote_reconnect", self.state)
+        self.assertEqual(self.state["remote_verified"]["server"], "2.0")
+
+    def test_wait_for_missing_peer_and_exact_unix_endpoint(self):
+        self.state["awaiting_remote_reconnect"] = {"package": "test"}
+        self.mocks["inventory"].return_value = ({}, [], [])
+        self.mocks["choose_targets"].return_value = []
+        self.assertEqual(guard.evaluate(self.cfg, self.state, True), "waiting_for_client_reconnect")
+        self.assertTrue(guard.unix_listener(["codex", "app-server", "--listen=unix://"]))
+        self.assertFalse(guard.unix_listener(["codex", "app-server", "--listen=unix:///custom"]))
+        self.mocks["terminate_verified"].assert_not_called()
 
     def test_remote_verification_rejects_another_socket_peer(self):
         with patch.object(guard, "Rpc") as rpc:

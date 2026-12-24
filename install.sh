@@ -1,70 +1,125 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-only
-# SysNest bootstrap. Only the final line invokes main, including when piped into sh.
+# POSIX sh and bash. Only the complete final command may start installation.
 set -eu
+trap 'printf "%s\n" "SysNest: incomplete installer. Download it again." >&2; exit 1' EXIT
+
+say() {
+    if [ "$lang" = zh ]; then printf '%s\n' "$2"; else printf '%s\n' "$1"; fi
+}
 
 fail() {
-    printf 'SysNest · %s\n' "$*" >&2
+    printf 'SysNest: ' >&2
+    say "$@" >&2
     exit 1
 }
 
-as_root() {
+detect_language() {
+    lang=en
+    case "${TERM:-}" in linux|dumb|unknown) return ;; esac
+    locale_name=${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}
+    case "$locale_name" in
+        [zZ][hH].*|[zZ][hH]_[a-zA-Z][a-zA-Z].*) ;;
+        C.*|c.*|[a-zA-Z][a-zA-Z].*|[a-zA-Z][a-zA-Z]_[a-zA-Z][a-zA-Z].*) [ -n "${TERM:-}" ] || return 0 ;;
+        *) return ;;
+    esac
+    case "${locale_name#*.}" in
+        [uU][tT][fF]-8|[uU][tT][fF]8) ;;
+        *) return ;;
+    esac
+    # Also reject locale warnings (e.g. an SSH client forwarded an unknown LANG).
+    encoding=$(/usr/bin/locale charmap 2>&1) || return 0
+    if [ "$encoding" = UTF-8 ]; then lang=zh; fi
+}
+
+# A minimal image may need tzdata with Python. Keep debconf off the menu
+# terminal even when sudo drops environment variables.
+run_apt() {
+    set -- /usr/bin/env LC_ALL=C DEBIAN_FRONTEND=noninteractive /usr/bin/apt-get "$@"
     if [ "$(id -u)" = 0 ]; then
         "$@"
     else
-        sudo -- "$@"
+        /usr/bin/sudo -- "$@"
     fi
 }
 
+python_ready() {
+    [ -x /usr/bin/python3 ] && /usr/bin/python3 -IB -c 'import sys, ssl, sqlite3, zipfile, zlib
+sys.exit(sys.version_info < (3, 10))' 2>/dev/null
+}
+
 prepare() {
+    [ -r /etc/os-release ] || fail 'Cannot identify the OS.' '无法识别操作系统。'
     # shellcheck disable=SC1091
     . /etc/os-release
     case "${ID:-}" in
         debian|ubuntu) ;;
-        *) fail '仅支持 Debian 和 Ubuntu。' ;;
+        *) fail 'Only Debian and Ubuntu are supported.' '仅支持 Debian 和 Ubuntu。' ;;
     esac
-    if [ "$(id -u)" != 0 ] && ! command -v sudo >/dev/null 2>&1; then
-        fail '安装需要管理员权限。请用 root 运行，或使用拥有 sudo 权限的账号。'
+    if [ ! -x /usr/bin/apt-get ] || [ ! -x /usr/bin/dpkg ]; then
+        fail 'APT and dpkg are required.' '需要 APT 和 dpkg。'
     fi
+    arch=$(/usr/bin/dpkg --print-architecture) || fail 'Cannot identify the architecture.' '无法识别系统架构。'
+    case "$arch" in
+        amd64|arm64) ;;
+        *) fail 'Only amd64 and arm64 are supported.' '仅支持 amd64 和 arm64。' ;;
+    esac
+    printf '[OK]  %s %s / %s\n' "$ID" "${VERSION_ID:-}" "$arch"
+    if [ "$(id -u)" != 0 ]; then
+        if [ ! -x /usr/bin/sudo ] || ! /usr/bin/sudo -v; then
+            fail 'Run as root or use an account with sudo access.' '请用 root 运行，或使用拥有 sudo 权限的账号。'
+        fi
+    fi
+
     set --
-    if [ ! -x /usr/bin/python3 ] || ! /usr/bin/python3 -IB -c 'import ssl, zipfile, sqlite3' 2>/dev/null; then
-        set -- "$@" python3
-    fi
-    if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then
-        set -- "$@" ca-certificates
-    fi
+    if ! python_ready; then set -- "$@" python3; fi
+    if [ ! -s /etc/ssl/certs/ca-certificates.crt ]; then set -- "$@" ca-certificates; fi
     if [ "$#" -gt 0 ]; then
-        printf '将通过 APT 补齐依赖 %s\n' "$*"
-        as_root /usr/bin/apt-get -o APT::Update::Error-Mode=any update
-        as_root /usr/bin/apt-get install -y --no-remove --no-upgrade --no-install-recommends "$@"
+        say "[APT] Installing $*" "[APT] 正在安装 $*"
+        run_apt -o APT::Update::Error-Mode=any update </dev/null ||
+            fail 'APT update failed. Check your network and package sources.' 'APT 索引刷新失败，请检查网络和软件源。'
+        run_apt install -y --no-remove --no-upgrade --no-install-recommends "$@" </dev/null ||
+            fail 'Could not install dependencies. Check the APT output.' '依赖安装失败，请检查 APT 输出。'
     fi
-    /usr/bin/python3 -IB -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
-        fail '需要系统 Python 3.10 或更高版本，请使用 Debian 12+ 或 Ubuntu 22.04+。'
+    python_ready || fail 'System Python 3.10+ with ssl, sqlite3, zipfile and zlib is required.' \
+        '需要系统 Python 3.10 或更高版本，含 ssl、sqlite3、zipfile 和 zlib。'
+    [ -s /etc/ssl/certs/ca-certificates.crt ] ||
+        fail 'Missing HTTPS certificates. Check ca-certificates.' '缺少 HTTPS 证书，请检查 ca-certificates。'
+    say '[OK]  Python and HTTPS certificates' '[OK]  Python 和 HTTPS 证书'
 }
 
 download() {
-    /usr/bin/python3 -IB - "$1" <<'PY'
+    /usr/bin/python3 -IB - "$1" "$lang" <<'PY'
 import hashlib
+from http.client import HTTPException
 from io import BytesIO
 from pathlib import Path
 import re
 import sys
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
+import zlib
 
-# Keep this in sync with the runtime files, independent of zip timestamps and docs.
-expected = "03fd74b313b746533229addc5dcd96d2945fe5dd1a4ede0b2e05c6f64a93271f"
+
+def stop(en, zh):
+    sys.exit("SysNest: " + (zh if sys.argv[2:] == ["zh"] else en))
+
+
+# Generated by tools/refresh_installer.py. Updaters read only this JSON record.
+sysnest_update = {"version":"2.3.0","revision":1,"source_sha256":"3052037a0dfea2dfbfac1dc683b7e0eede18600c853d54162e12442715e58d6e","signature":""}
 url = "https://codeload.github.com/q1ngyang/SysNest/zip/refs/heads/master"
 root = Path(sys.argv[1])
 runtime = re.compile(r"SysNest-master/(LICENSE|__main__\.py|\.vimrc|sysnest/(?:[a-z_]+\.py|zshrc|omz\.zsh))")
 try:
     with urlopen(url, timeout=60) as response:
         raw = response.read(4_000_001)
+    if not raw:
+        stop("Empty source download.", "下载的源码包为空。")
     if len(raw) > 4_000_000:
-        sys.exit("SysNest 源码包过大，已停止。")
+        stop("Source archive is too large.", "源码包过大，已停止。")
     with ZipFile(BytesIO(raw)) as archive:
         if sum(item.file_size for item in archive.infolist()) > 8_000_000:
-            sys.exit("SysNest 解压大小异常，已停止。")
+            stop("Unpacked archive is too large.", "解压大小异常，已停止。")
         files = {}
         for item in archive.infolist():
             match = runtime.fullmatch(item.filename)
@@ -72,50 +127,79 @@ try:
                 continue
             name = match.group(1)
             if name in files:
-                sys.exit("SysNest 源码包有重复文件，已停止。")
+                stop("Duplicate file in source archive.", "源码包有重复文件，已停止。")
             files[name] = archive.read(item)
     digest = hashlib.sha256()
     for name in sorted(files):
         digest.update(name.encode("ascii") + b"\0" + hashlib.sha256(files[name]).digest())
-    if digest.hexdigest() != expected:
-        sys.exit("SysNest 源码校验失败。请检查网络或稍后重新获取最新安装脚本。")
+    if digest.hexdigest() != sysnest_update["source_sha256"]:
+        stop("Source verification failed. Download the latest installer and retry.",
+             "源码校验失败。请检查网络或稍后重新获取最新安装脚本。")
     for name, data in files.items():
         path = root / name
         path.parent.mkdir(exist_ok=True)
         with path.open("xb") as out:
             out.write(data)
-except (OSError, BadZipFile, RuntimeError, ValueError) as exc:
-    sys.exit(f"获取 SysNest 失败。{exc}")
+    # Import the local package only after verifying every runtime file.
+    sys.path.insert(0, str(root))
+    from sysnest import bundle
+    (root / "sysnest.pyz").write_bytes(bundle.build(root, "q1ngyang/SysNest", sysnest_update))
+except KeyboardInterrupt:
+    sys.exit(130)
+except (OSError, BadZipFile, RuntimeError, ValueError, EOFError, HTTPException, zlib.error) as exc:
+    detail = str(exc).encode("ascii", "backslashreplace").decode("ascii")
+    stop(f"Cannot download or unpack the source. {detail}", f"下载或解压源码失败。{exc}")
 PY
 }
 
 main() {
-    [ "$#" -le 1 ] || fail '用法  sh install.sh [--no-start]'
-    case "${1:-}" in
-        --help|-h) printf '%s\n' 'sh install.sh  安装并打开 SysNest' 'sh install.sh --no-start  仅安装命令'; exit 0 ;;
-        --no-start) start=no ;;
-        '') start=yes ;;
-        *) fail '用法  sh install.sh [--no-start]' ;;
-    esac
+    start=yes
+    help=no
+    lang=${SYSNEST_LANG:-auto}
+    case "$lang" in en|zh|auto) ;; *) lang=en ;; esac
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --help|-h) help=yes ;;
+            --no-start) start=no ;;
+            --lang) shift; lang=${1:-} ;;
+            --lang=*) lang=${1#*=} ;;
+            *) printf '%s\n' 'SysNest: bash install.sh [--lang auto|en|zh] [--no-start]' >&2; exit 2 ;;
+        esac
+        case "$lang" in
+            en|zh|auto) ;;
+            *) printf '%s\n' 'SysNest: --lang requires auto, en or zh.' >&2; exit 2 ;;
+        esac
+        shift
+    done
+    if [ "$lang" = auto ]; then detect_language; fi
+    if [ "$help" = yes ]; then
+        say 'Install SysNest and open the menu. Use --no-start to install only.' \
+            '安装并打开 SysNest。加 --no-start 仅安装命令。'
+        printf '%s\n' 'bash install.sh [--lang auto|en|zh] [--no-start]'
+        return 0
+    fi
     if [ "$start" = yes ] && [ ! -t 0 ]; then
-        ( : </dev/tty ) 2>/dev/null || fail '请在交互终端运行，或加 --no-start 仅安装命令。'
+        ( : </dev/tty ) 2>/dev/null ||
+            fail 'A terminal is required. Use --no-start to install only.' '请在交互终端运行，或加 --no-start 仅安装命令。'
         exec </dev/tty
     fi
+    say 'SysNest setup' 'SysNest 安装'
     prepare
-    work=$(mktemp -d -t sysnest.XXXXXXXX)
+    work=$(mktemp -d -t sysnest.XXXXXXXX) || fail 'Cannot create temporary directory.' '无法创建临时目录。'
     trap 'rm -rf -- "$work"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' HUP TERM
-    printf '%s\n' '正在从 GitHub 下载并校验 SysNest…'
+    say 'Downloading and verifying the source from GitHub...' '正在从 GitHub 下载并校验源码…'
     download "$work"
-    /usr/bin/python3 -IB "$work" install-cli
+    say '[OK]  Source verified' '[OK]  源码校验通过'
+    /usr/bin/python3 -IB "$work/sysnest.pyz" --lang "$lang" install-cli
     if [ "$start" = yes ]; then
-        if [ -f /etc/sysnest/manifest.json ]; then
-            /usr/bin/python3 -IB "$work"
-        else
-            /usr/bin/python3 -IB /usr/local/bin/sysnest
-        fi
+        entry=/usr/local/bin/sysnest
+        if [ -f /etc/sysnest/manifest.json ]; then entry=$work/sysnest.pyz; fi
+        /usr/bin/python3 -IB "$entry" --lang "$lang"
     fi
 }
 
-main "$@"
+# Parse the whole group before doing any work. After reopening /dev/tty,
+# explicitly exit so the shell cannot read further keystrokes as shell code.
+{ trap - EXIT; main "$@"; exit 0; }

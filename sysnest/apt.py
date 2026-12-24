@@ -11,7 +11,7 @@ import time
 
 from .common import (AG, AG_EXE, APPS, BIN, CHAT, EXECUTABLES, KEYS, LABEL, NAME,
                      PACKAGE, PUBLIC_KEYS, PYTHON, REPOS, SOURCES, STATE, SUITES,
-                     Error, ensure_dir, load_config, managed, read, run, targets,
+                     Error, diagnostic, display, ensure_dir, language, load_config, managed, read, run, targets, tr,
                      trusted, write)
 from .guard import stable_idle
 
@@ -25,14 +25,14 @@ APT_CACHE = "/usr/bin/apt-cache"
 def architecture():
     arch = run(["/usr/bin/dpkg", "--print-architecture"]).strip()
     if arch not in {"amd64", "arm64"}:
-        raise Error("仅支持 amd64 和 arm64。")
+        raise Error("Only amd64 and arm64 are supported.", "仅支持 amd64 和 arm64。")
     return arch
 
 
 def validate_source(arch, content, app=CHAT):
     """Allow only one vendor entry and an explicit, package-scoped keyring."""
     if arch not in {"amd64", "arm64"}:
-        raise Error("仅支持 amd64 和 arm64。")
+        raise Error("Only amd64 and arm64 are supported.", "仅支持 amd64 和 arm64。")
     if app == AG:
         lines = [line.strip() for line in content.splitlines()
                  if line.strip() and not line.lstrip().startswith("#")]
@@ -40,7 +40,8 @@ def validate_source(arch, content, app=CHAT):
         key = f"signed-by={KEYS[AG]}"
         if (not match or match[2] not in {REPOS[AG], REPOS[AG] + "/"} or match[3] != SUITES[AG]
                 or match[1].split() not in ([key], [f"arch={arch}", key], [key, f"arch={arch}"])):
-            raise Error("Antigravity App 软件源或签名设置与预期不符，请检查 antigravity-app.list。")
+            raise Error("Unexpected Antigravity App source or signing settings. Check antigravity-app.list.",
+                        "Antigravity App 软件源或签名设置与预期不符，请检查 antigravity-app.list。")
         return
     fields = {}
     ended = False
@@ -53,14 +54,15 @@ def validate_source(arch, content, app=CHAT):
         key, sep, value = line.partition(":")
         key = key.lower()
         if ended or not sep or key in fields or not re.fullmatch("[a-z0-9-]+", key):
-            raise Error("ChatGPT 源格式异常或包含多个条目。")
+            raise Error("Invalid ChatGPT source format or multiple entries.", "ChatGPT 源格式异常或包含多个条目。")
         fields[key] = value.strip()
     fields.pop("x-repolib-name", None)
     if (fields.pop("architectures", arch) != arch or fields != {
         "types": "deb", "uris": REPOS[CHAT], "suites": SUITES[CHAT],
         "components": "main", "signed-by": str(KEYS[CHAT]),
     }):
-        raise Error("ChatGPT 软件源或签名设置与预期不符，请检查官方安装。")
+        raise Error("Unexpected ChatGPT source or signing settings. Check the official installation.",
+                    "ChatGPT 软件源或签名设置与预期不符，请检查官方安装。")
 
 
 def check_source(app=CHAT):
@@ -75,7 +77,8 @@ def installed(app=CHAT):
     raw = run(["/usr/bin/dpkg-query", "-W", "-f=${Status}\n${Version}", PACKAGE[app]],
               stderr=subprocess.DEVNULL).splitlines()
     if len(raw) != 2 or raw[0] != "install ok installed":
-        raise Error(f"{PACKAGE[app]} 未正确安装或处于 hold 状态。")
+        raise Error(f"{PACKAGE[app]} is not fully installed or is on hold.",
+                    f"{PACKAGE[app]} 未正确安装或处于 hold 状态。")
     return raw[1]
 
 
@@ -95,7 +98,7 @@ def ready(app):
     check_source(app)
     for path in EXECUTABLES[app]:
         if not path.is_file() or not os.access(path, os.X_OK):
-            raise Error(f"缺少 {path}，请检查官方软件包。")
+            raise Error(f"Missing {path}. Check the official package.", f"缺少 {path}，请检查官方软件包。")
     return version
 
 
@@ -103,7 +106,7 @@ def cache_dir(cfg, app=CHAT):
     base = Path(cfg["cache_base"])
     mount = Path(cfg["cache_mount"])
     if not base.is_absolute() or not base.is_relative_to(mount) or not mount.is_mount():
-        raise Error(f"缓存盘未挂载或目录异常 {mount}")
+        raise Error(f"Cache volume missing or invalid path: {mount}", f"缓存盘未挂载或目录异常 {mount}")
     root = base / NAME
     return root if app == CHAT else root / PACKAGE[app]
 
@@ -177,12 +180,14 @@ def other_account_active(uid):
 
 def probe(cfg, *, manual=False, force=False, recover=False):
     if force and not manual:
-        raise Error("自动任务不能使用强制切换。")
+        raise Error("Automatic jobs cannot force a restart.", "自动任务不能使用强制切换。")
     if not recover and other_account_active(cfg["uid"]):
-        raise Error("其他账户正在使用 ChatGPT 或 Codex，已推迟系统级更新。")
+        raise Error("Another account is using ChatGPT or Codex. System-wide update deferred.",
+                    "其他账户正在使用 ChatGPT 或 Codex，已推迟系统级更新。")
     runtime = f"/run/user/{cfg['uid']}"
     env = {"HOME": cfg["home"], "USER": cfg["user"], "LOGNAME": cfg["user"],
            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "XDG_RUNTIME_DIR": runtime,
+           "SYSNEST_LANG": language(),
            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime}/bus", "CODEX_HOME": cfg["codex_home"]}
     args = [PYTHON, "-IB", str(BIN), "_probe", "--apply" if recover else "--apt-ready"]
     if manual:
@@ -193,7 +198,7 @@ def probe(cfg, *, manual=False, force=False, recover=False):
                             cwd="/", env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, timeout=210 if recover else 50)
     if result.returncode not in (0, 75):
-        raise Error("用户进程检查失败。")
+        raise Error("User process check failed.", "用户进程检查失败。")
     return result.returncode == 0
 
 
@@ -201,7 +206,7 @@ def candidate(opts, app=CHAT):
     policy = run([APT_CACHE, *opts, "policy", PACKAGE[app]])
     match = re.search(r"^\s*Candidate: ([0-9][A-Za-z0-9.+:~-]*)\s*$", policy, re.M)
     if not match or REPOS[app] not in policy or SUITES[app] + "/main" not in policy:
-        raise Error("未找到签名源中的候选版本。")
+        raise Error("No candidate version found in the signed repository.", "未找到签名源中的候选版本。")
     return match[1]
 
 
@@ -211,9 +216,10 @@ def plan(version, opts, app=CHAT):
     simulation = run([*args, "-s", *target])
     actions = re.findall(r"^(Inst|Conf|Remv|Purg) (\S+)", simulation, re.M)
     if actions != [("Inst", PACKAGE[app]), ("Conf", PACKAGE[app])]:
-        raise Error("计划包含其他软件包或操作，拒绝自动安装。")
+        raise Error("The plan includes other packages or actions. Automatic installation refused.",
+                    "计划包含其他软件包或操作，拒绝自动安装。")
     if run(["/usr/bin/dpkg", "--audit"]).strip():
-        raise Error("dpkg 有未处理的事务。")
+        raise Error("dpkg has unfinished transactions.", "dpkg 有未处理的事务。")
     return [*args, "-y"], target
 
 
@@ -235,14 +241,15 @@ def check(cfg, status, mode, app=CHAT):
     manual = mode in {"update", "force"}
     force = mode == "force"
     if app != CHAT and mode in {"recover", "force"}:
-        raise Error("后台切换仅适用于 ChatGPT。")
+        raise Error("Backend restarts are only available for ChatGPT.", "后台切换仅适用于 ChatGPT。")
     if mode == "recover":
         return "runtime_checked" if probe(cfg, manual=True, recover=True) else "runtime_deferred"
     if mode not in {"check", "auto", "update", "force"}:
-        raise Error("未知操作。")
+        raise Error("Unknown operation.", "未知操作。")
+    recovered = True
     if mode == "auto" and app == CHAT:
         # Handle an external apt upgrade even while the network is down.
-        probe(cfg, recover=True)
+        recovered = probe(cfg, recover=True)
     ag_quiet = None
     if app == AG and mode != "check":
         ag_quiet = antigravity_ready(cfg, status, manual)
@@ -263,7 +270,7 @@ def check(cfg, status, mode, app=CHAT):
         if manual and app == CHAT:
             return ("runtime_checked" if probe(cfg, manual=True, force=force, recover=True)
                     else "runtime_deferred")
-        return "up_to_date"
+        return "up_to_date" if recovered else "runtime_deferred"
     run(["/usr/bin/dpkg", "--compare-versions", version, "gt", current])
     if mode == "check":
         plan(version, opts, app)
@@ -284,7 +291,7 @@ def check(cfg, status, mode, app=CHAT):
     # No time limit or automatic kill while dpkg is committing a transaction.
     run([*args, "--no-download", *target], timeout=None, capture=False)
     if installed(app) != version:
-        raise Error("dpkg 返回的已安装版本与目标不符。")
+        raise Error("dpkg reported a different version than requested.", "dpkg 返回的已安装版本与目标不符。")
     status.update(installed=version, upgraded_at=int(time.time()))
     (cache / "archives" / f"{PACKAGE[app]}_{version}_{arch}.deb").unlink(missing_ok=True)
     if app == CHAT and not probe(cfg, manual=manual, force=force, recover=True):
@@ -297,10 +304,11 @@ def selected(cfg, mode, choice=None):
     if mode in {"force", "recover"}:
         choice = choice or CHAT
         if choice != CHAT:
-            raise Error("强制更新和后台切换仅适用于 ChatGPT。")
+            raise Error("Forced updates and backend restarts are only available for ChatGPT.",
+                        "强制更新和后台切换仅适用于 ChatGPT。")
     apps = allowed if choice is None or choice == "all" else targets(choice)
     if not set(apps).issubset(allowed):
-        raise Error("请先在菜单 M 中启用对应应用。")
+        raise Error("Enable the app in menu M first.", "请先在菜单 M 中启用对应应用。")
     return apps
 
 
@@ -315,16 +323,28 @@ def worker(mode, choice=None):
             status = read(status_file(app), {})
             if not isinstance(status, dict):
                 status = {}
-            outcome = check(cfg, status, mode, app)
+            if mode in ("auto", "update", "check") and not present(app):
+                # Preserve the user's scope for a later reinstall. Never reinstall from a timer.
+                status = {}
+                outcome = "not_installed"
+            else:
+                outcome = check(cfg, status, mode, app)
             if outcome != "retry_later":
                 status.pop("failure_at", None)
                 status.pop("error", None)
+                status.pop("error_zh", None)
             if mode != "auto" and outcome in deferred and not result:
                 result = 75
         except (OSError, Error, subprocess.SubprocessError, ValueError, KeyError, TypeError) as exc:
             status.pop("idle", None)
-            status.update(failure_at=int(time.time()), error=str(exc)[:500])
-            print(f"{LABEL[app]}  {exc}", flush=True)
+            exc = diagnostic(exc)
+            status["failure_at"] = int(time.time())
+            if isinstance(exc, Error):
+                status.update(error=exc.en[:500], error_zh=exc.zh[:500])
+            else:
+                status["error"] = str(exc)[:500]
+                status.pop("error_zh", None)
+            print(f"{LABEL[app]}  {display(exc)}", flush=True)
             result, outcome = 1, "deferred_error"
         if mode != "auto":
             status["last_manual"] = {"at": int(time.time()), "outcome": outcome}
@@ -347,7 +367,8 @@ def bootstrap_index(cache, app, arch):
     record = run([APT_CACHE, *opts, "show", spec])
     hashes = re.findall(r"^SHA256: ([a-f0-9]{64})$", record, re.M)
     if len(hashes) != 1 or f"Architecture: {arch}\n" not in record:
-        raise Error("签名索引缺少唯一的校验值或架构不匹配。")
+        raise Error("The signed index lacks a unique checksum or the architecture differs.",
+                    "签名索引缺少唯一的校验值或架构不匹配。")
     return opts, version, hashes[0]
 
 
@@ -356,7 +377,7 @@ def download_client(cache, app, arch, opts, version, expected):
         timeout=1800, capture=False)
     files = list(cache.glob("*.deb"))
     if len(files) != 1:
-        raise Error("下载的软件包数量不符。")
+        raise Error("Expected exactly one downloaded package.", "下载的软件包数量不符。")
     path = files[0]
     trusted(path)
     checksum = hashlib.sha256()
@@ -364,10 +385,10 @@ def download_client(cache, app, arch, opts, version, expected):
         for chunk in iter(lambda: source.read(1024 * 1024), b""):
             checksum.update(chunk)
     if checksum.hexdigest() != expected:
-        raise Error("下载内容与签名索引的 SHA-256 不符。")
+        raise Error("The download does not match the SHA-256 in the signed index.", "下载内容与签名索引的 SHA-256 不符。")
     for field, value in (("Package", PACKAGE[app]), ("Version", version), ("Architecture", arch)):
         if run(["/usr/bin/dpkg-deb", "-f", path, field]).strip() != value:
-            raise Error(f"下载的软件包字段 {field} 不匹配。")
+            raise Error(f"Unexpected {field} in the downloaded package.", f"下载的软件包字段 {field} 不匹配。")
     return path
 
 
@@ -376,38 +397,43 @@ def new_packages(plan_text, app, version):
     installs, configs = {}, []
     for line in plan_text.splitlines():
         if line.startswith(("Remv ", "Purg ")):
-            raise Error("安装需要移除已有包，请先人工检查。")
+            raise Error("Installation would remove packages. Review it manually.", "安装需要移除已有包，请先人工检查。")
         if line.startswith("Inst "):
             match = re.match(r"Inst (\S+) \(([^ )]+)", line)
             if not match or match[1] in installs:
-                raise Error("安装会变更已有软件包或计划异常，请先人工检查。")
+                raise Error("The plan is invalid or would change existing packages. Review it manually.",
+                            "安装会变更已有软件包或计划异常，请先人工检查。")
             installs[match[1]] = match[2]
         if line.startswith("Conf "):
             configs.append(line.split()[1])
     if installs.get(PACKAGE[app]) != version or sorted(configs) != sorted(installs):
-        raise Error("安装计划与目标不符，请先检查系统包状态。")
+        raise Error("The plan does not match the request. Check the system package state.",
+                    "安装计划与目标不符，请先检查系统包状态。")
     return installs
 
 
 def install_client(cfg, app, confirm):
     """Interactive only. The installed package supplies its persistent repository."""
     if app not in APPS:
-        raise Error("不支持该应用。")
+        raise Error("Unsupported app.", "不支持该应用。")
     if present(app):
-        print(f"{LABEL[app]} 已在系统中，跳过首次安装。更新请用菜单 3。")
+        print(tr(f"{LABEL[app]} is already installed. Choose A to update it.",
+                 f"{LABEL[app]} 已在系统中，跳过首次安装。更新请用菜单 A。"))
         return True
     arch = architecture()
     if run(["/usr/bin/dpkg", "--audit"]).strip():
-        raise Error("dpkg 有未处理的事务。")
+        raise Error("dpkg has unfinished transactions.", "dpkg 有未处理的事务。")
     if os.path.lexists(SOURCES[app]):
         check_source(app)
     if os.path.lexists(KEYS[app]):
         trusted(KEYS[app])
         if KEYS[app].read_bytes() != base64.b64decode(PUBLIC_KEYS[app]):
-            raise Error("已有仓库密钥与内置版本不符，请先核实密钥变更。")
+            raise Error("The existing repository key differs from the bundled key. Verify the key change first.",
+                        "已有仓库密钥与内置版本不符，请先核实密钥变更。")
     base = cache_dir(cfg).parent
     if re.search(r"[^a-zA-Z0-9_./+-]", str(base)):
-        raise Error("首次安装的缓存路径仅支持英文字母、数字、斜线、点、加号、下划线和连字符。")
+        raise Error("Use only ASCII letters, digits and / . + _ - in the initial installation cache path.",
+                    "首次安装的缓存路径仅支持英文字母、数字、斜线、点、加号、下划线和连字符。")
     ensure_dir(base)
     with tempfile.TemporaryDirectory(prefix=NAME + "-setup-", dir=base) as tmp:
         cache = Path(tmp)
@@ -426,21 +452,102 @@ def install_client(cfg, app, confirm):
             try:
                 simulation = run([*args, "-s", *target], timeout=90)
             except subprocess.CalledProcessError as exc:
-                raise Error("无法解析依赖。请检查 APT 提示和系统版本，必要时先用 sudo apt update 刷新系统索引。") from exc
+                raise Error("Cannot resolve dependencies. Check APT and the OS version. Run sudo apt update if needed.",
+                            "无法解析依赖。请检查 APT 提示和系统版本，必要时先用 sudo apt update 刷新系统索引。") from exc
             return new_packages(simulation, app, version)
 
         plan = preview()
-        print(f"将安装以下 {len(plan)} 个新软件包，客户端会配置官方 APT 源。")
+        print(tr(f"Installing {len(plan)} new packages. The app will configure its official APT source.",
+                 f"将安装以下 {len(plan)} 个新软件包，客户端会配置官方 APT 源。"))
         for name, number in plan.items():
             print(f"  {name}  {number}")
-        if not confirm(f"确认安装 {LABEL[app]} 及以上依赖？"):
-            print("已取消本次安装。")
+        if not confirm((f"Install {LABEL[app]} and these dependencies?", f"确认安装 {LABEL[app]} 及以上依赖？")):
+            print(tr("Installation cancelled.", "已取消本次安装。"))
             return False
         if present(app) or preview() != plan:
-            raise Error("安装计划发生变化，请重新确认。")
+            raise Error("The installation plan changed. Review it again.", "安装计划发生变化，请重新确认。")
         run([*args, "-y", *target], capture=False, timeout=None)
         if installed(app) != version:
-            raise Error("客户端安装后的版本不符。")
-        print(f"已安装 {LABEL[app]} {version}。请从桌面应用菜单打开并登录。")
+            raise Error("The installed app version differs from the plan.", "客户端安装后的版本不符。")
+        print(tr(f"Installed {LABEL[app]} {version}. Open the app from the desktop menu and sign in.",
+                 f"已安装 {LABEL[app]} {version}。请从桌面应用菜单打开并登录。"))
         ready(app)
         return True
+
+
+def one_off(cfg, app, mode, confirm):
+    """Check a vendor index or upgrade a closed, unmanaged desktop app."""
+    if app not in APPS or mode not in ("check", "update"):
+        raise Error("Unsupported app action.", "不支持此应用操作。")
+    base = cache_dir(cfg).parent
+    ensure_dir(base)
+    with tempfile.TemporaryDirectory(prefix="sysnest-check-", dir=base) as tmp:
+        cache = Path(tmp)
+        cache.chmod(0o755)
+        exists = present(app)
+        current = ready(app) if exists else tr("Not installed", "未安装")
+        arch = architecture()
+        opts, version, _ = bootstrap_index(cache, app, arch)
+        print(f"{LABEL[app]}  {current} -> {version}")
+        if mode == "check" or current == version:
+            return 0
+        if not exists:
+            raise Error("Choose install first.", "请先选择安装。")
+        run(["/usr/bin/dpkg", "--compare-versions", version, "gt", current])
+
+        def review():
+            if (antigravity_running() if app == AG else other_account_active(-1)):
+                raise Error("Close the app and its background processes first.", "请先关闭应用及相关后台进程。")
+            if installed(app) != current or check_source(app) != arch:
+                raise Error("App or repository changed.", "应用或软件源已变化。")
+            return plan(version, opts, app)
+
+        args, target = review()
+        if not confirm((f"Update {LABEL[app]} now?", f"现在更新 {LABEL[app]}？")):
+            return 1
+        run([*args, "--download-only", *target], timeout=1800, capture=False)
+        args, target = review()
+        run([*args, "--no-download", *target], timeout=None, capture=False)
+        if installed(app) != version:
+            raise Error("Installed version differs from the plan.", "安装后的版本与计划不符。")
+        print(tr("Update installed.", "已安装新版。"))
+        return 0
+
+
+def remove_client(app, confirm):
+    """Only remove the named official APT package. No purge, dependency removal or autoremove."""
+    if app not in APPS:
+        raise Error("Select one application.", "请一次选择一款应用。")
+    if not present(app):
+        print(tr("Already uninstalled.", "已卸载。"))
+        return 0
+    package = PACKAGE[app]
+    args = [APT_GET, "-o", "APT::Get::AutomaticRemove=false", "-o", "APT::Get::Purge=false",
+            "-o", "DPkg::Lock::Timeout=0", "-o", "Dpkg::Use-Pty=0"]
+    target = ["remove", package]
+
+    def review():
+        version = installed(app)  # Also refuses packages on hold.
+        if (antigravity_running() if app == AG else other_account_active(-1)):
+            raise Error("Close the app and background sessions first.", "请先退出应用及相关后台会话。")
+        if run(["/usr/bin/dpkg", "--audit"]).strip():
+            raise Error("Finish pending dpkg transactions first.", "请先处理 dpkg 未完成的事务。")
+        plan = run([*args, "-s", *target], timeout=60)
+        actions = re.findall(r"^(Inst|Conf|Remv|Purg) (\S+)", plan, re.M)
+        if actions != [("Remv", package)]:
+            raise Error("Removal would change other packages or purge settings. Stopped.",
+                        "卸载计划会变动其他软件包或清除配置，已停止。")
+        return version
+
+    version = review()
+    print(f"  {LABEL[app]}  {package}  {version}")
+    if not confirm((f"Remove {package} for all users? Keep user data and dependencies.",
+                    f"为所有用户卸载 {package}？保留用户数据和依赖。"), word="REMOVE"):
+        return 1
+    if review() != version:
+        raise Error("Package changed. Review again.", "软件包已变化，请重新确认。")
+    run([*args, "-y", *target], capture=False, timeout=None)
+    if present(app):
+        raise Error("Removal incomplete. Check APT.", "未完成卸载，请检查 APT。")
+    print(tr("Uninstalled. User data kept.", "已卸载，用户数据已保留。"))
+    return 0
